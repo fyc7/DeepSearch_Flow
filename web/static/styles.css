@@ -381,9 +381,12 @@ body {
 
 .review-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 2px;
+}
+@media (max-width: 1180px) {
+  .review-grid { grid-template-columns: 1fr; }
 }
 .review-box {
   border: 1px solid var(--border);
@@ -397,6 +400,7 @@ body {
 }
 .review-box.ok { border-color: #a7f3d0; background: #f0fdf4; }
 .review-box.no { border-color: #fecaca; background: #fef2f2; }
+.review-box.mid { border-color: #fde68a; background: #fffbeb; }
 .review-head {
   position: sticky;
   top: 0;
@@ -412,6 +416,7 @@ body {
 }
 .review-box.ok .review-head { color: var(--ok); background: #f0fdf4; }
 .review-box.no .review-head { color: var(--err); background: #fef2f2; }
+.review-box.mid .review-head { color: var(--warn); background: #fffbeb; }
 .pin-btn {
   border: 1px solid rgba(0, 0, 0, 0.12);
   background: rgba(255, 255, 255, 0.78);
@@ -427,6 +432,7 @@ body {
 .pin-btn:hover { background: #fff; color: var(--text); }
 .review-box.ok .pin-btn.active { background: var(--ok); border-color: var(--ok); color: #fff; }
 .review-box.no .pin-btn.active { background: var(--err); border-color: var(--err); color: #fff; }
+.review-box.mid .pin-btn.active { background: var(--warn); border-color: var(--warn); color: #fff; }
 .review-resizer {
   height: 8px;
   margin: 2px 0 6px;

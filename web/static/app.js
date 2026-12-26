@@ -11,9 +11,11 @@ const state = {
   sse: null,
   pinReviewOk: false,
   pinReviewNo: false,
+  pinReviewMid: false,
   reviewHeight: Math.max(64, Math.min(520, Number(localStorage.getItem("dsf_review_h") || 132))),
   reviewScrollOk: 0,
   reviewScrollNo: 0,
+  reviewScrollMid: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -347,7 +349,30 @@ function renderRunHeader() {
       })),
   ];
 
-  const reviewHtml = (confirmedItems.length || rejectedItems.length)
+  const pendingItems = [
+    ...activeHyps
+      .filter((h) => ["pending", "deferred", "stale"].includes(h.status))
+      .map((h) => {
+        const stLbl = h.status === "deferred" ? "暂放" : h.status === "stale" ? "搁置" : (h.retry_priority ? "优先重验" : "待验");
+        const att = h.attempts ? ` ${h.attempts}/${h.max_attempts || 3}` : "";
+        return {
+          tag: `${h.id} ${stLbl}${att}`,
+          text: h.claim || "",
+          note: [h.evidence || "", (h.rewrite_queries || []).length ? `改写建议: ${h.rewrite_queries.join(" / ")}` : ""].filter(Boolean).join(" | "),
+          cids: h.citation_ids || [],
+        };
+      }),
+    ...activeChecklist
+      .filter((c) => c.status !== "verified")
+      .map((c) => ({
+        tag: "约束待核",
+        text: c.constraint || "",
+        note: c.evidence || "核验中 / 待闭环",
+        cids: [],
+      })),
+  ];
+
+  const reviewHtml = (confirmedItems.length || rejectedItems.length || pendingItems.length)
     ? `<div class="review-grid">
         <div class="review-box ok" id="review-box-ok" style="height:${state.reviewHeight}px;">
           <div class="review-head">
@@ -375,14 +400,29 @@ function renderRunHeader() {
                 </div>`).join("")
             : `<div class="review-empty">暂无确凿不符合项</div>`}
         </div>
+        <div class="review-box mid" id="review-box-mid" style="height:${state.reviewHeight}px;">
+          <div class="review-head">
+            <span>◷ 待验 / 暂放 / 搁置（${pendingItems.length}）</span>
+            <button type="button" class="pin-btn ${state.pinReviewMid ? "active" : ""}" id="btn-pin-mid" title="开启后始终自动滚动到最末行">${state.pinReviewMid ? "↓ 跟随中" : "↓ 跟随末行"}</button>
+          </div>
+          ${pendingItems.length
+            ? pendingItems.map((it) => `
+                <div class="review-item" title="${esc(it.note || it.text)}">
+                  <span class="badge b-warn">${esc(it.tag)}</span>
+                  <span class="review-text">${esc(it.text)}${it.cids.length ? ` <code>[${esc(it.cids.join(","))}]</code>` : ""}</span>
+                </div>`).join("")
+            : `<div class="review-empty">暂无待验/未决项</div>`}
+        </div>
       </div>
       <div class="review-resizer" id="review-resizer" title="按住上下拖动调整汇总区高度"></div>`
     : "";
 
   const prevOk = $("review-box-ok");
   const prevNo = $("review-box-no");
+  const prevMid = $("review-box-mid");
   if (prevOk) state.reviewScrollOk = prevOk.scrollTop;
   if (prevNo) state.reviewScrollNo = prevNo.scrollTop;
+  if (prevMid) state.reviewScrollMid = prevMid.scrollTop;
 
   const revHtml = activeRevisions.length
     ? `<div class="rev-strip" title="外侧老师对动态证据账本的修订审计记录">
@@ -421,8 +461,10 @@ function renderRunHeader() {
 
   const boxOk = $("review-box-ok");
   const boxNo = $("review-box-no");
+  const boxMid = $("review-box-mid");
   if (boxOk) boxOk.scrollTop = state.pinReviewOk ? boxOk.scrollHeight : state.reviewScrollOk;
   if (boxNo) boxNo.scrollTop = state.pinReviewNo ? boxNo.scrollHeight : state.reviewScrollNo;
+  if (boxMid) boxMid.scrollTop = state.pinReviewMid ? boxMid.scrollHeight : state.reviewScrollMid;
 
   const pinOkBtn = $("btn-pin-ok");
   if (pinOkBtn) {
@@ -442,6 +484,15 @@ function renderRunHeader() {
       if (state.pinReviewNo && boxNo) boxNo.scrollTop = boxNo.scrollHeight;
     });
   }
+  const pinMidBtn = $("btn-pin-mid");
+  if (pinMidBtn) {
+    pinMidBtn.addEventListener("click", () => {
+      state.pinReviewMid = !state.pinReviewMid;
+      pinMidBtn.classList.toggle("active", state.pinReviewMid);
+      pinMidBtn.textContent = state.pinReviewMid ? "↓ 跟随中" : "↓ 跟随末行";
+      if (state.pinReviewMid && boxMid) boxMid.scrollTop = boxMid.scrollHeight;
+    });
+  }
   const resizer = $("review-resizer");
   if (resizer) {
     resizer.addEventListener("mousedown", (e) => {
@@ -454,8 +505,10 @@ function renderRunHeader() {
         state.reviewHeight = nextH;
         const okEl = $("review-box-ok");
         const noEl = $("review-box-no");
+        const midEl = $("review-box-mid");
         if (okEl) { okEl.style.height = `${nextH}px`; if (state.pinReviewOk) okEl.scrollTop = okEl.scrollHeight; }
         if (noEl) { noEl.style.height = `${nextH}px`; if (state.pinReviewNo) noEl.scrollTop = noEl.scrollHeight; }
+        if (midEl) { midEl.style.height = `${nextH}px`; if (state.pinReviewMid) midEl.scrollTop = midEl.scrollHeight; }
       };
       const onUp = () => {
         resizer.classList.remove("dragging");
