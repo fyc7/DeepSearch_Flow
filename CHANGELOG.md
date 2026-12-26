@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.6.5 (2026-12-26) — 缓存 SSLContext 消除事件循环冻结 + 跳过匿名 Jina 401 + 摘要保底
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **消灭并发假超时**（`tools/fetch_tool.py`、`tools/search_tool.py`）：缓存复用进程级 `ssl.SSLContext`（`AsyncClient` 初始化从 `2.2~3.0s` 降至 `<1ms`，消除 Windows 上 `14s+` 事件循环冻结）；HTML 解析移入 `asyncio.to_thread`。
+- **抓取回退与报错透明化**（`tools/fetch_tool.py`、`subagents.py`）：无 `JINA_API_KEY` 时不再盲撞 `r.jina.ai`（已拦截匿名请求 `40103`）；正文抓取失败时自动保留 Tavily/Exa 搜索摘要作为 `snippet_fallback` 保底证据；`HybridFetcher` 聚合保留全部 fetcher 报错，空 `TimeoutError` 改为明确超时提示。
+
+---
+
 ## v0.6.4 (2026-12-26) — 接入 Tavily 与 Exa 免费月度检索源
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。

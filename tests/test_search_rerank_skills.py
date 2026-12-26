@@ -192,7 +192,7 @@ async def test_tavily_and_exa_searchers_and_builder(monkeypatch):
             return self._payload
 
     class _FakeAsyncClient:
-        def __init__(self, timeout=20.0, follow_redirects=True):
+        def __init__(self, timeout=20.0, follow_redirects=True, verify=None):
             pass
 
         async def __aenter__(self):
@@ -232,3 +232,36 @@ async def test_tavily_and_exa_searchers_and_builder(monkeypatch):
     monkeypatch.delenv("BOCHA_API_KEY", raising=False)
     ms = build_multi_searcher(RetrievalConfig(search_sources="serper,iqs,tavily,exa,bocha,duckduckgo"))
     assert [s.name for s in ms.searchers] == ["tavily", "exa", "duckduckgo"]
+
+
+async def test_cached_ssl_context_and_hybrid_fetcher_skips_anon_jina():
+    from deepsearch_flow.tools.fetch_tool import HybridFetcher, build_fetcher, get_cached_ssl_context
+
+    # 1) SSLContext 单例缓存
+    ctx1 = get_cached_ssl_context()
+    ctx2 = get_cached_ssl_context()
+    assert ctx1 is ctx2
+
+    # 2) 无 JINA_API_KEY 时跳过匿名 r.jina.ai 回退（避免白撞 40103）
+    f_no_key = build_fetcher(RetrievalConfig(fetch_mode="hybrid", jina_api_key=""))
+    assert isinstance(f_no_key, HybridFetcher) and len(f_no_key.fetchers) == 1
+    f_with_key = build_fetcher(RetrievalConfig(fetch_mode="hybrid", jina_api_key="jina-demo"))
+    assert isinstance(f_with_key, HybridFetcher) and len(f_with_key.fetchers) == 3
+
+    # 3) HybridFetcher 保留全部底层报错，不被后者覆盖
+    class _FailFetcher:
+        def __init__(self, name, msg):
+            self.name = name
+            self._msg = msg
+
+        async def fetch(self, url, query=None):
+            raise RuntimeError(self._msg)
+
+    hf = HybridFetcher([_FailFetcher("simple", "403 Forbidden"), _FailFetcher("jina_direct", "401 Unauthorized")])
+    try:
+        await hf.fetch("https://example.com")
+        assert False, "expected RuntimeError"
+    except RuntimeError as exc:
+        s = str(exc)
+        assert "simple: RuntimeError: 403 Forbidden" in s
+        assert "jina_direct: RuntimeError: 401 Unauthorized" in s

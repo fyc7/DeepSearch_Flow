@@ -10,6 +10,8 @@ import asyncio
 import io
 import os
 import re
+import ssl
+import threading
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -18,6 +20,24 @@ from bs4 import BeautifulSoup
 
 from ..config import RetrievalConfig
 from ..schemas import Document
+
+_SSL_LOCK = threading.Lock()
+_CACHED_SSL_CTX: Optional[ssl.SSLContext] = None
+
+
+def get_cached_ssl_context() -> ssl.SSLContext:
+    """进程级缓存 SSLContext：避免 Windows 下每次新建 httpx.AsyncClient() 阻塞事件循环 2~3 秒。"""
+    global _CACHED_SSL_CTX
+    if _CACHED_SSL_CTX is None:
+        with _SSL_LOCK:
+            if _CACHED_SSL_CTX is None:
+                try:
+                    import certifi
+
+                    _CACHED_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+                except Exception:
+                    _CACHED_SSL_CTX = ssl.create_default_context()
+    return _CACHED_SSL_CTX
 
 DEFAULT_BROWSER_HEADERS = {
     "User-Agent": (
@@ -160,13 +180,21 @@ class SimpleFetcher:
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"invalid_url_scheme: {url[:60]}")
         timeout = httpx.Timeout(connect=min(10.0, self.cfg.fetch_timeout_s), read=self.cfg.fetch_timeout_s, write=self.cfg.fetch_timeout_s, pool=self.cfg.fetch_timeout_s)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, http2=True) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=True,
+            http2=True,
+            verify=get_cached_ssl_context(),
+        ) as client:
             resp = await client.get(url, headers=_headers(url))
             resp.raise_for_status()
             ct = (resp.headers.get("content-type") or "").lower()
             if "pdf" in ct or url.lower().endswith(".pdf"):
                 return await asyncio.to_thread(self._parse_pdf, url, resp.content)
-            html = _decode_html_bytes(resp)
+        return await asyncio.to_thread(self._parse_html, url, resp, query)
+
+    def _parse_html(self, url: str, resp: httpx.Response, query: Optional[str]) -> Document:
+        html = _decode_html_bytes(resp)
         soup = BeautifulSoup(html, "html.parser")
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
@@ -218,7 +246,11 @@ class JinaReaderFetcher:
         }
         if self.cfg.jina_api_key:
             headers["Authorization"] = f"Bearer {self.cfg.jina_api_key}"
-        async with httpx.AsyncClient(timeout=max(self.cfg.fetch_timeout_s, 20.0), follow_redirects=True) as client:
+        async with httpx.AsyncClient(
+            timeout=max(self.cfg.fetch_timeout_s, 20.0),
+            follow_redirects=True,
+            verify=get_cached_ssl_context(),
+        ) as client:
             resp = await client.get(f"{self.base_url}{target}", headers=headers)
             resp.raise_for_status()
             text = _clean_text(resp.text)
@@ -240,13 +272,15 @@ class HybridFetcher:
         self.min_chars = min_chars
 
     async def fetch(self, url: str, query: Optional[str] = None) -> Document:
-        last_exc: Optional[Exception] = None
+        errs: list[str] = []
         best_fallback: Optional[Document] = None
         for f in self.fetchers:
+            fname = getattr(f, "name", type(f).__name__)
             try:
                 doc = await f.fetch(url, query=query)
             except Exception as exc:
-                last_exc = exc
+                detail = str(exc).strip()[:140]
+                errs.append(f"{fname}: {type(exc).__name__}" + (f": {detail}" if detail else ""))
                 continue
             low, reason = _is_low_quality(doc.content, min_chars=self.min_chars)
             doc.quality = reason
@@ -256,8 +290,8 @@ class HybridFetcher:
                 best_fallback = doc
         if best_fallback is not None:
             return best_fallback
-        if last_exc is not None:
-            raise last_exc
+        if errs:
+            raise RuntimeError(" | ".join(errs))
         raise RuntimeError("HybridFetcher 未配置可用 fetcher")
 
 
@@ -267,10 +301,9 @@ def build_fetcher(cfg: RetrievalConfig) -> HybridFetcher | SimpleFetcher | JinaR
         return SimpleFetcher(cfg)
     if mode == "jina":
         return JinaReaderFetcher(cfg, engine=os.getenv("JINA_ENGINE", "direct").strip() or "direct")
-    return HybridFetcher(
-        [
-            SimpleFetcher(cfg),
-            JinaReaderFetcher(cfg, engine="direct"),
-            JinaReaderFetcher(cfg, engine="browser"),
-        ]
-    )
+    # r.jina.ai 现拦截匿名请求（40103）；仅在配置了 JINA_API_KEY 时启用 Jina 回退
+    fetchers: list[object] = [SimpleFetcher(cfg)]
+    if (cfg.jina_api_key or "").strip():
+        fetchers.append(JinaReaderFetcher(cfg, engine="direct"))
+        fetchers.append(JinaReaderFetcher(cfg, engine="browser"))
+    return HybridFetcher(fetchers)

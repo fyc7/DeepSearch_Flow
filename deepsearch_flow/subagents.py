@@ -174,23 +174,49 @@ async def execute_search_pipeline(
 
     async def _fetch_and_compress(item):
         tf = time.perf_counter()
+        n_fetchers = len(fetcher.fetchers) if hasattr(fetcher, "fetchers") else 1
+        outer_timeout = cfg.retrieval.fetch_timeout_s * max(1, min(n_fetchers, 2)) + 5.0
+        doc = None
+        fetch_err = ""
         try:
             doc = await asyncio.wait_for(
                 fetcher.fetch(item.url, query=f"{objective} {query}"),
-                timeout=cfg.retrieval.fetch_timeout_s + 5.0,
+                timeout=outer_timeout,
             )
         except Exception as exc:
+            detail = str(exc).strip()[:200]
+            fetch_err = (
+                f"TimeoutError: 抓取超时 (>{int(outer_timeout)}s)"
+                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and not detail
+                else f"{type(exc).__name__}: {detail}"
+            )
+            snip = (getattr(item, "snippet", "") or "").strip()
+            if len(snip) >= 24:
+                from .schemas import Document as _Doc
+
+                doc = _Doc(
+                    url=item.url,
+                    title=item.title,
+                    content=f"[搜索摘要保底，正文抓取失败]\n{snip}",
+                    fetcher="snippet_fallback",
+                    quality="snippet_only",
+                )
             emitter.emit(
                 "fetch",
                 span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
                 parent_id=parent_span_id,
                 agent=agent_label,
-                title=f"抓取失败: {item.title[:36] or item.url[:36]}",
+                title=f"抓取{'降级摘要' if doc else '失败'}: {item.title[:34] or item.url[:34]}",
                 status="warn",
                 elapsed_ms=int((time.perf_counter() - tf) * 1000),
-                data={"url": item.url, "error": f"{type(exc).__name__}: {str(exc)[:160]}"},
+                data={
+                    "url": item.url,
+                    "error": fetch_err,
+                    "snippet_fallback": doc is not None,
+                },
             )
-            return None
+            if doc is None:
+                return None
 
         ev = await compress_document(
             flash_llm,

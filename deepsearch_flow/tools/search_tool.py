@@ -17,6 +17,7 @@ import httpx
 from ..config import RetrievalConfig
 from ..schemas import SearchBatch, SearchResult
 from ..workspace import RunWorkspace
+from .fetch_tool import get_cached_ssl_context
 
 
 class AsyncSearcher(Protocol):
@@ -36,7 +37,7 @@ class SerperSearcher:
 
     async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
                 resp = await client.post(
                     "https://google.serper.dev/search",
                     headers={"X-API-KEY": self.api_key, "Content-Type": "application/json"},
@@ -89,7 +90,7 @@ class AliyunIQSSearcher:
             "contents": {"mainText": False, "markdownText": False, "summary": False, "rerankScore": True},
         }
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
                 resp = await client.post(f"{self.base_url}/search/unified", headers=headers, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
@@ -119,7 +120,7 @@ class BochaSearcher:
 
     async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
                 resp = await client.post(
                     "https://api.bochaai.com/v1/web-search",
                     headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
@@ -164,7 +165,7 @@ class TavilySearcher:
 
     async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
                 resp = await client.post(
                     "https://api.tavily.com/search",
                     headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
@@ -212,7 +213,7 @@ class ExaSearcher:
 
     async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
                 resp = await client.post(
                     "https://api.exa.ai/search",
                     headers={"x-api-key": self.api_key, "Content-Type": "application/json"},
@@ -341,6 +342,7 @@ class WikipediaSearcher:
             async with httpx.AsyncClient(
                 timeout=self.timeout_s,
                 follow_redirects=True,
+                verify=get_cached_ssl_context(),
                 headers={"User-Agent": "DeepSearchFlow/0.2 (https://localhost; research-eval)"},
             ) as client:
                 resp = await client.get(
