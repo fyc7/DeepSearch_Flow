@@ -2,10 +2,30 @@
 """可核验引用注册表：给每条实证摘录分配稳定 ID（C1, C2...），防张冠李戴与编造链接。"""
 from __future__ import annotations
 
+import re
 import threading
 from typing import Optional
+from urllib.parse import urlsplit, urlunsplit
 
 from ..schemas import CitationRecord
+
+_QUOTE_NOISE_RE = re.compile(r"[\s“”‘’\"'`「」『』()（）\[\]【】、，。；：！？.,;:!?—–\-]+")
+
+
+def _norm_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        sp = urlsplit(raw)
+        path = sp.path.rstrip("/")
+        return urlunsplit((sp.scheme.lower(), sp.netloc.lower(), path, sp.query, ""))
+    except Exception:
+        return raw.rstrip("/").lower()
+
+
+def _norm_quote(quote: str) -> str:
+    return _QUOTE_NOISE_RE.sub("", (quote or "").casefold())
 
 
 class CitationRegistry:
@@ -13,12 +33,14 @@ class CitationRegistry:
         self._lock = threading.Lock()
         self._records: list[CitationRecord] = []
         self._by_key: dict[tuple[str, str], str] = {}
+        self._by_url: dict[str, list[tuple[str, CitationRecord]]] = {}
         if initial:
             for item in initial:
                 rec = CitationRecord.model_validate(item)
                 self._records.append(rec)
-                key = (rec.url.strip(), rec.quote.strip()[:120])
-                self._by_key[key] = rec.id
+                nu, nq = _norm_url(rec.url), _norm_quote(rec.quote)
+                self._by_key[(nu, nq[:160])] = rec.id
+                self._by_url.setdefault(nu, []).append((nq, rec))
 
     def add(
         self,
@@ -32,12 +54,23 @@ class CitationRegistry:
     ) -> CitationRecord:
         clean_url = (url or "").strip()
         clean_quote = (quote or "").strip()
-        key = (clean_url, clean_quote[:120])
+        nu, nq = _norm_url(clean_url), _norm_quote(clean_quote)
+        key = (nu, nq[:160])
         with self._lock:
             existing_id = self._by_key.get(key)
             if existing_id:
                 for rec in self._records:
                     if rec.id == existing_id:
+                        if verified and not rec.verified:
+                            rec.verified = True
+                        return rec
+            # 同页近似重复引文去重（防轻微空白/截断差重复发放新 C# ID）
+            if nu and len(nq) >= 30:
+                for prev_nq, rec in self._by_url.get(nu, []):
+                    if not prev_nq:
+                        continue
+                    shorter, longer = (nq, prev_nq) if len(nq) <= len(prev_nq) else (prev_nq, nq)
+                    if len(shorter) >= 30 and shorter in longer:
                         if verified and not rec.verified:
                             rec.verified = True
                         return rec
@@ -53,6 +86,7 @@ class CitationRegistry:
             )
             self._records.append(rec)
             self._by_key[key] = cid
+            self._by_url.setdefault(nu, []).append((nq, rec))
             return rec
 
     def mark_verified(self, citation_ids: list[str]) -> None:

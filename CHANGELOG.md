@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.7.7 (2026-12-27) — Agent 瘦身与 2 处真实去重 Bug 修复（冻结 Agent 架构前收口）
+
+- **统一猜测写入入口**（`ledger.py`、`graph.py`）：新增 `register_hypothesis()` 作为 Lead 与 Mentor 共用的唯一新增猜测入口，统一做归一化去重、死胡同黑名单拦截、`depends_on` 校验与 ID 分配，根治 Lead 照抄 Mentor 猜测空转一轮的问题。
+- **引用去重修复**（`tools/citations.py`）：`CitationRegistry.add()` 改为按归一化 URL（去 `#fragment` 与尾斜杠）+ 归一化引文/同页子串包含（≥30 字）去重，消除同页同句重复发放新 `[C#]` ID。
+- **零触发分支瘦身与 Prompt 精简**（`config.py`、`mentor.py`、`graph.py`）：① `HYP_ESCALATE_TO_VERIFIER` 默认改 `false`（近 7 题 0 触发，保留环境变量开关）；② 从老师主 Prompt `RULES` 移出 `rehabilitate` 说明（近 7 题 0 触发）；③ 精简 `LEAD_SYSTEM` / `MENTOR_WATCH_PROMPT` / `DIAGNOSE_PROMPT` / `RULES` 中重复表述，并微调 `dedupe_issues` 支持二元字符包含度去重。
+
+---
+
 ## v0.7.6 (2026-12-27) — 血缘图全中文化与详细改动展开 + 单次运行秒数预算透传
 
 - **血缘图中文说明与详情展开**（`runner.py`、`app.js`、`styles.css`）：自动解析 `改进日志.md` 与 `CHANGELOG.md`，将血缘图全部版本节点标题与说明中文化，点击节点即可展开结构化改动详情（问题 / 改动 / 验证）及来源；补齐 `v0.3.0` 与 `v0.7.1` 中文记录。

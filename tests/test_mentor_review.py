@@ -4,7 +4,7 @@ from copy import deepcopy
 import pytest
 
 from deepsearch_flow.graph import _build_live_checklist
-from deepsearch_flow.ledger import apply_ledger_ops, dependencies, next_id
+from deepsearch_flow.ledger import apply_ledger_ops, dependencies, next_id, register_hypothesis
 from deepsearch_flow.mentor import dedupe_issues, review_round, update_issues
 from deepsearch_flow.schemas import HypothesisItem
 from deepsearch_flow.tools.citations import CitationRegistry
@@ -191,3 +191,32 @@ def test_update_issues_dedupes_paraphrased_repeats_and_closes_normalized():
     assert any("PDP-10" in x for x in active)
     assert any("机构成立于哪一年" in x for x in active)
     assert len(dedupe_issues(active + [active[0].replace("“", "「").replace("”", "」")])) == 2
+
+
+def test_register_hypothesis_dedupes_lead_and_blocks_rejected():
+    items = []
+    rejected = [{"pattern": "旧错误方向A", "reason": "已证伪"}]
+    h1, err1 = register_hypothesis(
+        items=items, rejected=rejected, history=[],
+        claim="某蛋白与目标因子存在直接物理互作（而非遗传拮抗）",
+        mapped_constraint="条件1", suggested_query="protein interaction", proposed_by="mentor",
+    )
+    assert h1 is not None and err1 == "" and h1["id"] == "H1"
+    h_dup, err_dup = register_hypothesis(
+        items=items, rejected=rejected, history=[],
+        claim="某蛋白与目标因子存在直接物理互作(而非 遗传拮抗)",
+        mapped_constraint="条件1", suggested_query="protein interaction", proposed_by="lead",
+    )
+    assert h_dup is None and "重复" in err_dup and len(items) == 1
+    h_rej, err_rej = register_hypothesis(
+        items=items, rejected=rejected, history=[],
+        claim="验证旧错误方向A是否成立",
+        mapped_constraint="条件1", suggested_query="test", proposed_by="lead",
+    )
+    assert h_rej is None and "死胡同" in err_rej and len(items) == 1
+
+
+def test_dedupe_issues_merges_parenthetical_paraphrases():
+    a = "互作集合存在两套不一致来源（来源甲6条 vs 文献2条），二者未交叉核对，差集判定可能受影响"
+    b = "互作集合两套来源存在不一致，二者未交叉核对，差集判定可能受影响"
+    assert len(dedupe_issues([a, b])) == 1

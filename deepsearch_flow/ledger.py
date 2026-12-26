@@ -1,12 +1,19 @@
 """动态证据账本。只执行可核对的结构规则，语义判决来自 Mentor。"""
 from __future__ import annotations
 
+import re
 from copy import deepcopy
 from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
 from .schemas import HypothesisItem
 from .tools.citations import CitationRegistry
+
+_CLAIM_NOISE_RE = re.compile(r"[\s“”‘’\"'`「」『』()（）\[\]【】、，。；：！？.,;:!?—–\-]+")
+
+
+def _claim_key(value: str) -> str:
+    return _CLAIM_NOISE_RE.sub("", str(value or "").casefold())
 
 
 def _clamp_rubric(val: Any, default: int = 3) -> int:
@@ -207,32 +214,81 @@ def review_dependents(items: list[dict], roots: set[str], verdicts: list[dict],
     return log
 
 
+def register_hypothesis(
+    *,
+    items: list[dict],
+    rejected: list[dict],
+    history: list[dict],
+    claim: str,
+    mapped_constraint: str = "",
+    suggested_query: str = "",
+    depends_on: Any = None,
+    confidence: Any = 3,
+    scope_reduction: Any = 3,
+    verifiability: Any = 3,
+    score_reason: str = "",
+    proposed_by: str = "lead",
+) -> tuple[dict | None, str]:
+    """Lead 与 Mentor 共用的新增猜测唯一入口：统一做归一化去重、死胡同拦截、依赖校验与 ID 分配。"""
+    clean_claim = clean(claim, 260)
+    if not clean_claim:
+        return None, "claim 不能为空"
+    ck = _claim_key(clean_claim)
+    for existing in items:
+        if _claim_key(existing.get("claim", "")) == ck:
+            return None, f"与已有猜测 {existing.get('id')} 重复，跳过新增"
+    clean_query = clean(suggested_query, 180)
+    qk = _claim_key(clean_query)
+    for r in rejected:
+        pat = _claim_key(r.get("pattern", ""))
+        if pat and (pat in ck or (qk and pat in qk)):
+            return None, f"命中已证伪死胡同：{r.get('pattern')}"
+    parents = dependencies([] if depends_on is None else depends_on, items)
+    if parents is None:
+        return None, "depends_on 必须指向已核实且与本题相关的前提"
+    item = HypothesisItem(
+        id=next_id(items, history),
+        claim=clean_claim,
+        mapped_constraint=clean(mapped_constraint, 200),
+        suggested_query=clean_query,
+        depends_on=parents,
+        proposed_by=proposed_by,
+        confidence=_clamp_rubric(confidence, 3),
+        scope_reduction=_clamp_rubric(scope_reduction, 3),
+        verifiability=_clamp_rubric(verifiability, 3),
+        score_reason=clean(score_reason, 140),
+        status="pending",
+    ).model_dump()
+    items.append(item)
+    return item, ""
+
+
 def add_proposals(items: list[dict], rejected: list[dict], suggestions: list[dict],
                   history: list[dict], round_no: int, constraints: list[str]) -> list[dict]:
-    """新方向永远从 pending 开始。每轮至多两项，与 Lead 同分同权。"""
-    def key(value: str) -> str:
-        return "".join(value.casefold().split())
-
-    known = {key(h["claim"]) for h in items}
-    blocked = [key(r["pattern"]) for r in rejected if r.get("pattern")]
+    """新方向永远从 pending 开始。每轮至多两项，复用 register_hypothesis 与 Lead 同权去重。"""
     added = []
     for raw in sorted(rows(suggestions), key=rubric_score, reverse=True):
         claim, query = clean(raw.get("claim")), clean(raw.get("suggested_query"))
         anchor, reason = clean(raw.get("anchor_constraint")), clean(raw.get("score_reason"))
-        parents = dependencies(raw.get("depends_on", []), items)
         if (not all((claim, anchor, query, reason)) or anchor not in constraints
-                or any(type(raw.get(k)) is not int for k in ("confidence", "scope_reduction", "verifiability"))
-                or parents is None or key(claim) in known
-                or any(p in key(claim) or p in key(query) for p in blocked)):
+                or any(type(raw.get(k)) is not int for k in ("confidence", "scope_reduction", "verifiability"))):
             continue
-        new = HypothesisItem(
-            id=next_id(items, history), claim=claim, proposed_by="mentor", depends_on=parents,
-            suggested_query=query, mapped_constraint=anchor, score_reason=reason,
-            confidence=_clamp_rubric(raw.get("confidence")), scope_reduction=_clamp_rubric(raw.get("scope_reduction")),
-            verifiability=_clamp_rubric(raw.get("verifiability")),
-        ).model_dump()
-        items.append(new)
-        known.add(key(claim))
+        new, _ = register_hypothesis(
+            items=items,
+            rejected=rejected,
+            history=history + added,
+            claim=claim,
+            mapped_constraint=anchor,
+            suggested_query=query,
+            depends_on=raw.get("depends_on", []),
+            confidence=raw.get("confidence"),
+            scope_reduction=raw.get("scope_reduction"),
+            verifiability=raw.get("verifiability"),
+            score_reason=reason,
+            proposed_by="mentor",
+        )
+        if new is None:
+            continue
         added.append(dict(round=round_no, op="propose", target_id=new["id"], reason=reason,
                           before=[], after=[deepcopy(new)], rubric_score=rubric_score(new)))
         if len(added) == 2:

@@ -30,7 +30,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .config import FlowConfig, extract_token_usage
 from .events import TraceEmitter
-from .ledger import _clamp_rubric, apply_ledger_ops, dependencies, next_id, rubric_score, valid_refs
+from .ledger import _clamp_rubric, apply_ledger_ops, dependencies, next_id, register_hypothesis, rubric_score, valid_refs
 from .mentor import SHARED_RUBRIC_RULES, dedupe_issues, previous_watch, review_round, update_issues
 from .middlewares import (
     BudgetGuard,
@@ -94,25 +94,12 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 你的目标是用可核验的完整证据链找到**唯一短客观答案**。
 
 核心工作原则（**2 + 1 信息增益节拍**）：
-1. **始终忠实于 `hard_constraints`（只读铁律）**：`hypotheses` 只是**待验猜测**。在变成 `verified` 之前，严禁当成下游前提。
-   新猜测用 depends_on 列出结论依赖的已核实前提 ID。仅用于发现线索或拆分的来源不算前提。
-   needs_relevance_check=true 的事实不得用于本题推理，须先补齐关联证据。老师补猜和你的猜测同等排序，不强制派发。
-   历史工具消息与当前账本冲突时，以最新账本为准。
-2. **每轮「最多 2 条渐进式原子猜测（轻量快查 `verify_hypothesis`）+ 1 条盲区探索（`explorer`）」**：
-   - **猜想必须渐进式且高消元**：每条 `add_hypothesis` 只推进 **1 个最小原子事实**（例如先验“作品 A 的作者是甲”，绝不把“作者 + 所属机构 + 获奖年份 + 后续影响”全塞进同一句！），并按与外侧老师**同一把 3 维标尺**填写 `confidence / scope_reduction / verifiability`（1~5）与 `score_reason`：
-     - 先梳理当前已知信息，优先挑几何平均分最高（`把握 × 消元 × 可验证`）且互不重合的最多 2 条待验猜测，调用 `verify_hypothesis(hypothesis_id, query="")`（**前 2 次轻量快查，无源报错仍未决时第 3 次自动升档为深度 `verifier`；不计入 `subagent` 并发上限；单轮代码上限 2 条**）；
-   - 若有标注 `retry_priority=true` 或含 `rewrite_queries` 的 `pending` 猜测，优先纳入本轮核验；
-   - **同时必派 1 个 `explorer` 子代理**（代码会自动把本轮正在核验的 2 条猜测作为「临时避让范围」传给它），优先从**最容易枚举的另一端独立硬约束**或剩余盲区反向突破，实现双向会师；
-   - 等这一轮“2 验 + 1 探”全部返回后，根据新证据与 `rejected_clues` 重新梳理，按需 `add_hypothesis` 补充下一轮最多 2 条新猜测。
-3. **两类专职子代理（调用 `task`，单轮最多并发 {max_conc} 个）**：
-   - `explorer`：宽搜、枚举候选、收集跨语种/跨地区实证别名（解耦未证实前提，只传本端已证实的硬约束）。
-   - `verifier`：也可直接派 `verifier` 独立核验强候选是否满足全部硬约束。
-   - `context_mode`：默认 `"isolated"`；前序背景较复杂时用 `"snapshot"`。
-4. **证据链完备性门禁（硬约束）**：
-   - 注意 `source_errors`：若是搜索源报错导致 0 条，换词重试，不当作“不存在”。
-   - 绝不再向子代理派发已出现在「已证伪死胡同清单」里的方向/关键词组合。
-   - 调用 `submit_answer` 时**必须提供 `constraint_checklist`**，**1:1 原样完整列出下方只读 `hard_constraints` 的每一条**（严禁删减、合并或自行改写成更短的清单），逐条标明 `status="verified"` 及真实存在的 `citation_id`。
-   - 任何约束未拿到直接原文实证（或引用 ID 无效）都会被代码硬拦截退回，严禁把不匹配的实体硬凑在一起！
+1. **忠实于只读 `hard_constraints`**：`hypotheses` 核验前严禁作下游前提（`needs_relevance_check=true` 须先补关联证据）；`depends_on` 只填真正依赖的已核实前提 ID。冲突时以最新账本为准。
+2. **每轮「最多 2 条原子猜测（`verify_hypothesis`）+ 1 条盲区探索（`explorer`）」**：
+   - `add_hypothesis` 只推进 **1 个最小原子事实**，按统一 3 维标尺打分（1~5）并自动去重；
+   - 优先核验 `retry_priority=true` 或几何平均分最高且互不重合的最多 2 条（`verify_hypothesis` 不占 `subagent` 配额），并派 1 个 `explorer`（自动避让本轮猜测）从另一端独立约束双向突破。
+3. **子代理（`task`，单轮最多并发 {max_conc} 个）**：`explorer` 宽搜/收集实证别名（解耦未证实前提）；`verifier` 独立核验强候选；`context_mode` 默认 `"isolated"`，背景复杂用 `"snapshot"`。
+4. **交卷门禁**：源报错 0 条须换词重试，不重复搜索 `rejected_clues`；`submit_answer` 必须 **1:1 原样覆盖全部只读 `hard_constraints`** 并附真实 `citation_id`，未闭环会被硬拦截。
 
 {skill_index}
 
@@ -899,36 +886,33 @@ def build_flow_runtime(
                 verify_calls.append(tc)
 
             elif name == "add_hypothesis":
-                claim = str(args.get("claim") or "").strip()
-                parents = dependencies(args.get("depends_on") if args.get("depends_on") is not None else [], hypotheses)
-                if parents is None:
+                item_dict, err_msg = register_hypothesis(
+                    items=hypotheses,
+                    rejected=rejected_clues,
+                    history=revision_log,
+                    claim=str(args.get("claim") or ""),
+                    mapped_constraint=str(args.get("mapped_constraint") or ""),
+                    suggested_query=str(args.get("suggested_query") or ""),
+                    depends_on=args.get("depends_on"),
+                    confidence=args.get("confidence", 3),
+                    scope_reduction=args.get("scope_reduction", 3),
+                    verifiability=args.get("verifiability", 3),
+                    score_reason=str(args.get("score_reason") or ""),
+                    proposed_by="lead",
+                )
+                if item_dict is None:
                     new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps(
-                        {"added": False, "reason": "depends_on 必须指向已核实且与本题相关的前提"}, ensure_ascii=False)))
-                elif not claim:
-                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"added": False, "reason": "claim 不能为空"}, ensure_ascii=False)))
+                        {"added": False, "reason": err_msg}, ensure_ascii=False)))
                 else:
-                    hid = next_id(hypotheses, revision_log)
-                    item = HypothesisItem(
-                        id=hid,
-                        depends_on=parents,
-                        claim=claim,
-                        mapped_constraint=str(args.get("mapped_constraint") or "").strip(),
-                        suggested_query=str(args.get("suggested_query") or "").strip(),
-                        confidence=_clamp_rubric(args.get("confidence"), 3),
-                        scope_reduction=_clamp_rubric(args.get("scope_reduction"), 3),
-                        verifiability=_clamp_rubric(args.get("verifiability"), 3),
-                        score_reason=str(args.get("score_reason") or "").strip()[:140],
-                        status="pending",
-                    )
-                    hypotheses.append(item.model_dump())
+                    hid = item_dict["id"]
                     emitter.emit(
                         "hypothesis_added",
                         span_id=f"{span_id}_{hid}",
                         parent_id=span_id,
                         agent="lead",
-                        title=f"新增待验猜测 {hid}: {claim[:40]}",
+                        title=f"新增待验猜测 {hid}: {item_dict['claim'][:40]}",
                         status="muted",
-                        data=item.model_dump(),
+                        data=item_dict,
                     )
                     new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"added": True, "hypothesis_id": hid, "status": "pending"}, ensure_ascii=False)))
 

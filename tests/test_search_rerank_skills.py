@@ -305,3 +305,31 @@ async def test_cached_ssl_context_and_hybrid_fetcher_skips_anon_jina():
         s = str(exc)
         assert "simple: RuntimeError: 403 Forbidden" in s
         assert "jina_direct: RuntimeError: 401 Unauthorized" in s
+
+
+def test_citation_registry_dedupes_url_fragment_and_substring_quote():
+    reg = CitationRegistry()
+    r1 = reg.add(
+        url="https://Example.com/paper/#section-1",
+        title="Paper",
+        quote="This study confirms that protein X interacts directly with regulator Y in vitro under standard conditions.",
+        verified=False,
+    )
+    # 同页去 fragment/尾斜杠 + 空白/标点微差或子串摘录（>=30字）必须复用 C1 并升级 verified
+    r2 = reg.add(
+        url="https://example.com/paper/",
+        title="Paper",
+        quote="confirms that protein X interacts directly with regulator Y in vitro under standard conditions",
+        verified=True,
+    )
+    assert r1.id == r2.id == "C1"
+    assert len(reg.all_records()) == 1
+    assert reg.all_records()[0].verified is True
+    # 不同页面即使同引文仍应独立分配 C2
+    r3 = reg.add(
+        url="https://other.example/paper",
+        title="Other",
+        quote="confirms that protein X interacts directly with regulator Y in vitro under standard conditions",
+        verified=True,
+    )
+    assert r3.id == "C2" and len(reg.all_records()) == 2

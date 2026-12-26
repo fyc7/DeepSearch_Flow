@@ -308,9 +308,12 @@ async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
 
     ws = RunWorkspace(tmp_path / "runs", "gate_test")
     em = TraceEmitter(ws.trace_path, "gate_test")
+    # 默认已关闭第 3 次升档深度 verifier（瘦身默认）；本用例显式开启开关以保持回归覆盖
+    assert RetrievalConfig().hyp_escalate_to_verifier is False
     cfg = FlowConfig(
         lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
         flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        retrieval=RetrievalConfig(hyp_escalate_to_verifier=True),
         runs_dir=tmp_path / "runs",
         skills_dir=Path(__file__).resolve().parents[1] / "skills",
         data_dir=Path(__file__).resolve().parents[1] / "data",
