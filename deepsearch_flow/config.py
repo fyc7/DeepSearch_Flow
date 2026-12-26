@@ -54,11 +54,8 @@ class ModelSpec:
 class GuardrailConfig:
     max_subagent_concurrency: int = 3
     subagent_timeout_s: float = 180.0
-    max_searches_per_explorer: int = 4
-    max_searches_per_verifier: int = 3
-    stagnation_rounds_trigger: int = 2
     max_total_steps: int = 18
-    max_total_tool_calls: int = 55
+    max_total_tool_calls: int = 45
     max_total_seconds: float = 600.0
     summarize_trigger_messages: int = 18
     summarize_keep_recent: int = 8
@@ -128,11 +125,8 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
     guardrails = GuardrailConfig(
         max_subagent_concurrency=max(1, _env_int("MAX_SUBAGENT_CONCURRENCY", 3)),
         subagent_timeout_s=max(10.0, _env_float("SUBAGENT_TIMEOUT_S", 180.0)),
-        max_searches_per_explorer=max(1, _env_int("MAX_SEARCHES_PER_EXPLORER", 4)),
-        max_searches_per_verifier=max(1, _env_int("MAX_SEARCHES_PER_VERIFIER", 3)),
-        stagnation_rounds_trigger=max(1, _env_int("STAGNATION_ROUNDS_TRIGGER", 2)),
         max_total_steps=max(4, _env_int("MAX_TOTAL_STEPS", 18)),
-        max_total_tool_calls=max(4, _env_int("MAX_TOTAL_TOOL_CALLS", 55)),
+        max_total_tool_calls=max(4, _env_int("MAX_TOTAL_TOOL_CALLS", 45)),
         max_total_seconds=max(30.0, _env_float("MAX_TOTAL_SECONDS", 600.0)),
         summarize_trigger_messages=max(6, _env_int("SUMMARIZE_TRIGGER_MESSAGES", 18)),
         summarize_keep_recent=max(2, _env_int("SUMMARIZE_KEEP_RECENT", 8)),

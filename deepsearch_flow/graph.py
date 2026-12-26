@@ -58,8 +58,6 @@ class FlowState(TypedDict, total=False):
     done: bool
     budget_reason: str
     lead_round: int
-    stagnant_rounds: int
-    last_progress_sig: str
 
 
 BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前写一份极简“初始研究简报”（其中的每条拆解均视为**可被下游实证推翻的初始假设**，避免过早把宽泛描述窄化成单一特例）。
@@ -79,23 +77,20 @@ BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前写�
 LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 你的目标是用可核验的完整证据链找到**唯一短客观答案**。
 
-你的 6 条核心工作原则：
+你的 5 条核心工作原则：
 1. **一切中间输出均可被质疑**：研究简报只是初始假设，不是圣旨。
 2. **解耦未证实前提（双向独立枚举，再交叉对撞）**：派发子代理查某一端实体时，**只传该端已证实的硬约束**，不要把另一端尚未闭环的猜测词绑死在指令里；若已拿到多个候选列表，下一轮优先深挖最有特征的候选或按属性收窄，不要反复重查旧方向。
-3. **两类专职子代理（调用 `task`，单轮最多并发 {max_conc} 个；每个子代理自带搜索配额）**：
+3. **两类专职子代理（调用 `task`，单轮最多并发 {max_conc} 个）**：
    - `explorer`：宽搜、枚举候选、收集跨语种/跨地区实证别名。
    - `verifier`：当已有候选满足**多项强约束**时，**优先派 `verifier` 做反向核验**（假设它就是答案，逐条对照原题全部硬约束；若某条冲突，判断是候选错还是上游简报假设错）。
    - `context_mode`：默认 `"isolated"`；前序背景较复杂时用 `"snapshot"`。
-4. **停滞时优先“换思路”，而非强行质疑前提**：若连续多轮未产生新突破，先切换解题方向（例如从另一条独立线索反向切入、放宽/换语种检索、优先深挖候选实体特征）；只有多次尝试后仍出现实质冲突时，再建临时简报副本验证。
-5. **事务式临时简报副本（Copy-on-Write，不轻易改主简报）**：
+4. **事务式临时简报副本（Copy-on-Write，不轻易改主简报）**：
    - 只有在**多次尝试后（≥2 次子代理执行）或出现明确冲突（`premise_conflict` / 连续失败）**时，才调用 `propose_brief_draft` 创建一个临时副本（可对多个可疑前提分别建多个副本）。
    - 派子代理带 `draft_id` 按临时副本查证；拿到真实引用 `[C#]` 实证后调用 `commit_brief_draft` 写回主简报（逐步推进），未证出则调用 `discard_brief_draft` 丢弃。
-6. **证据链完备性门禁（硬约束）**：
+5. **证据链完备性门禁（硬约束）**：
    - 注意 `source_errors`：若是搜索源报错导致 0 条，换词重试，不当作“不存在”。
    - 调用 `submit_answer` 时**必须提供 `constraint_checklist`**，逐条标明每个硬约束的 `status="verified"` 及真实存在的 `citation_id`。
    - 任何约束未拿到直接原文实证（或引用 ID 无效）都会被代码硬拦截退回，严禁把不匹配的实体硬凑在一起！
-
-{stagnation_hint}
 
 {skill_index}
 
@@ -289,8 +284,6 @@ def serialize_checkpoint_state(
         "done": bool(state.get("done", False)),
         "budget_reason": state.get("budget_reason", ""),
         "lead_round": int(state.get("lead_round", 0)),
-        "stagnant_rounds": int(state.get("stagnant_rounds", 0)),
-        "last_progress_sig": str(state.get("last_progress_sig", "")),
         "citations": citations.dump(),
         "budget": budget.snapshot(),
         "tokens": tokens.model_dump(),
@@ -389,8 +382,6 @@ def build_flow_runtime(
             "constraint_checklist": [],
             "chain_complete": False,
             "lead_round": 0,
-            "stagnant_rounds": 0,
-            "last_progress_sig": "",
             "done": False,
         }
         emitter.emit(
@@ -442,32 +433,12 @@ def build_flow_runtime(
         )
         metrics["dangling_repairs"] += repaired
 
-        stagnant = int(state.get("stagnant_rounds", 0))
-        stagnation_hint = ""
-        if stagnant >= cfg.guardrails.stagnation_rounds_trigger:
-            stagnation_hint = (
-                f"=== 策略切换提示（已连续 {stagnant} 轮无实质新突破）===\n"
-                "请**优先换一种解题思路**再继续，而不是重复上一轮查询或强行质疑简报：\n"
-                "1) 若此前一直从上游顺推，改从下游已证实属性独立反搜（双向对撞）；\n"
-                "2) 若已有候选列表，停止盲搜宽列表，挑特征最强的候选派 `explorer`/`verifier` 深挖具体属性；\n"
-                "3) 放宽过窄的关键词、切换中英文/别称；若确有实质冲突，再酌情建临时简报副本验证。"
-            )
-            emitter.emit(
-                "middleware_block",
-                parent_id=span_id,
-                agent="lead",
-                title=f"检测到连续 {stagnant} 轮空转停滞 → 提示换思路",
-                status="warn",
-                data={"reason": "stagnation_switch_approach", "stagnant_rounds": stagnant},
-            )
-
         brief_dict = state.get("brief") or {}
         brief_ver = int(brief_dict.get("version") or 1)
         cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
         sys_msg = SystemMessage(
             content=LEAD_SYSTEM.format(
                 max_conc=cfg.guardrails.max_subagent_concurrency,
-                stagnation_hint=stagnation_hint,
                 skill_index=skills.render_index_prompt(),
                 brief_version=brief_ver,
                 brief_json=json.dumps(brief_dict, ensure_ascii=False, indent=2),
@@ -839,16 +810,6 @@ def build_flow_runtime(
                 )
 
         messages.extend(new_tool_msgs)
-        # 计算本轮是否有实质进展（仅看已核验引用数、新候选集合变化或主简报版本提升）
-        verified_cids = sum(1 for c in citations.all_records() if c.verified)
-        unique_cands = sorted({c for r in sub_results for c in (r.get("candidates") or []) if c})
-        progress_sig = f"v{brief_dict.get('version', 1)}|ver{verified_cids}|cand{len(unique_cands)}"
-        prev_sig = str(state.get("last_progress_sig") or "")
-        if not prev_sig or progress_sig != prev_sig:
-            new_stagnant = 0
-        else:
-            new_stagnant = int(state.get("stagnant_rounds", 0)) + 1
-
         out: dict[str, Any] = {
             "brief": brief_dict,
             "brief_drafts": brief_drafts,
@@ -861,8 +822,6 @@ def build_flow_runtime(
             "citation_ids": citation_ids,
             "constraint_checklist": constraint_checklist,
             "chain_complete": chain_complete,
-            "stagnant_rounds": new_stagnant,
-            "last_progress_sig": progress_sig,
         }
         _checkpoint(
             f"{round_no + 1:02d}_after_lead_r{round_no}",
@@ -990,6 +949,4 @@ def restore_state_from_checkpoint(cp: dict[str, Any]) -> FlowState:
         done=bool(cp.get("done", False)),
         budget_reason=cp.get("budget_reason", ""),
         lead_round=int(cp.get("lead_round", 0)),
-        stagnant_rounds=int(cp.get("stagnant_rounds", 0)),
-        last_progress_sig=str(cp.get("last_progress_sig", "")),
     )

@@ -320,11 +320,6 @@ async def run_subagent(
 
     local_tokens = 0
     local_tool_calls = 0
-    search_quota = (
-        cfg.guardrails.max_searches_per_explorer
-        if agent_type == "explorer"
-        else cfg.guardrails.max_searches_per_verifier
-    )
     seen_urls: set[str] = set()
     cids_seen: list[str] = []
     aliases_seen: dict[str, list[str]] = {}
@@ -340,22 +335,6 @@ async def run_subagent(
     async def web_search_tool(query: str, objective: str = "") -> str:
         """执行多源网络搜索 → 快模型重排 → 并发抓取 → 提取事实、别名与引用 ID。"""
         nonlocal local_tool_calls
-        if local_tool_calls >= search_quota:
-            emitter.emit(
-                "middleware_block",
-                parent_id=span_id,
-                agent=agent_label,
-                title=f"子代理搜索配额已满 ({local_tool_calls}/{search_quota})，转入总结",
-                status="warn",
-                data={"reason": "subagent_search_quota_exceeded", "quota": search_quota},
-            )
-            return json.dumps(
-                {
-                    "error": f"subagent_search_quota_exceeded({local_tool_calls}/{search_quota})",
-                    "note": "本隔间搜索配额已用完，请立即停止调工具，仅基于已拿到证据输出 JSON 总结。",
-                },
-                ensure_ascii=False,
-            )
         ok, reason = budget.check()
         if not ok:
             return json.dumps({"error": f"budget_exhausted:{reason}"}, ensure_ascii=False)
@@ -481,7 +460,6 @@ async def run_subagent(
                 break
 
             ended_with_tools = True
-            quota_hit = False
             for tc in tcs:
                 name = str(tc.get("name") or "")
                 tc_id = str(tc.get("id") or f"{task_id}_{turn}_{name}")
@@ -499,12 +477,7 @@ async def run_subagent(
                     out = await tool_map[name].ainvoke(args)
                 except Exception as exc:
                     out = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
-                out_str = str(out)
-                if "subagent_search_quota_exceeded" in out_str:
-                    quota_hit = True
-                messages.append(ToolMessage(tool_call_id=tc_id, name=name, content=out_str))
-            if quota_hit:
-                break
+                messages.append(ToolMessage(tool_call_id=tc_id, name=name, content=str(out)))
 
         # 修复空总结 Bug：若耗尽 max_turns 仍停在工具调用，或未产生有效正文，追加一次无工具强制总结回合
         if ended_with_tools or not final_text:
