@@ -31,7 +31,7 @@ from langgraph.graph import END, START, StateGraph
 from .config import FlowConfig, extract_token_usage
 from .events import TraceEmitter
 from .ledger import _clamp_rubric, apply_ledger_ops, dependencies, next_id, rubric_score, valid_refs
-from .mentor import SHARED_RUBRIC_RULES, previous_watch, review_round, update_issues
+from .mentor import SHARED_RUBRIC_RULES, dedupe_issues, previous_watch, review_round, update_issues
 from .middlewares import (
     BudgetGuard,
     enforce_subagent_limit,
@@ -563,10 +563,13 @@ def build_flow_runtime(
             # 硬铁律：只要老师自己列出了未解决 issues，代码强制驳回，不准“嘴上挑刺手下放行”！
             submitted = {str(c).strip().upper() for c in extra_cids or []}
             submitted.update(str(row.get("citation_id") or "").upper() for row in norm_checks)
-            _, resolved = update_issues(open_issues or [], obj, citations)
-            resolved = [r for r in resolved if set(r["citation_ids"]) <= submitted]
+            remaining, resolved = update_issues(open_issues or [], obj, citations)
+            kept_resolved = [r for r in resolved if set(r["citation_ids"]) <= submitted]
+            reopened = [r["issue"] for r in resolved if set(r["citation_ids"]) - submitted]
+            resolved = kept_resolved
             closed = {r["issue"] for r in resolved}
-            m_issues.extend(x for x in open_issues or [] if x not in closed and x not in m_issues)
+            carry = [x for x in (open_issues or []) if x not in closed] + reopened
+            m_issues = dedupe_issues(m_issues + carry, limit=8)
             aligned = obj["aligned"] and not m_issues and bool(final_answer.strip())
         except Exception as exc:
             emitter.emit(
@@ -612,9 +615,10 @@ def build_flow_runtime(
     def _emit_watch(rec: dict, start: float) -> None:
         round_no = rec["round"]
         span = f"mentor_r{round_no}"
-        labels = {"merge": "合并", "demote": "标疑降级", "replace": "凭证修正", "rehabilitate": "平反",
-                  "recheck": "关联复核", "propose": "补充待验猜测"}
-        for i, change in enumerate(rec["applied_ops"]):
+        labels = {"merge": "合并", "demote": "标疑下架", "replace": "凭证修正", "rehabilitate": "平反",
+                  "recheck": "关联复核"}
+        real_ops = [change for change in rec["applied_ops"] if change.get("op") != "propose"]
+        for i, change in enumerate(real_ops):
             op = change["op"]
             tgt = change.get("target_id") or "+".join(change.get("target_ids", [])) or change.get("pattern")
             emitter.emit("ledger_revised", span_id=f"rev_r{round_no}_{i}", parent_id=span, agent="mentor",

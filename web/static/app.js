@@ -481,6 +481,10 @@ function renderRunHeader() {
       }).join("")}</div>`
     : "";
 
+  const revChanges = activeRevisions.filter((r) => r.op && r.op !== "propose");
+  const mergedIds = new Set(revChanges.filter((r) => r.op === "merge").map((r) => r.kept_id || (r.target_ids || [])[0]).filter(Boolean));
+  const replacedIds = new Set(revChanges.filter((r) => r.op === "replace").map((r) => r.target_id).filter(Boolean));
+
   const confirmedItems = [
     ...activeChecklist.filter((c) => c.status === "verified").map((c) => ({
       tag: "约束",
@@ -488,12 +492,17 @@ function renderRunHeader() {
       note: c.evidence && c.evidence !== c.constraint ? c.evidence : "",
       cids: c.citation_id ? [c.citation_id] : [],
     })),
-    ...activeHyps.filter((h) => h.status === "verified").map((h) => ({
-      tag: h.id,
-      text: h.claim || "",
-      note: h.evidence || "",
-      cids: h.citation_ids || [],
-    })),
+    ...activeHyps.filter((h) => h.status === "verified").map((h) => {
+      const marks = [];
+      if (mergedIds.has(h.id)) marks.push("已合并");
+      else if (replacedIds.has(h.id) || String(h.evidence || "").startsWith("[老师凭新证替换]")) marks.push("已修正");
+      return {
+        tag: marks.length ? `${h.id}·${marks[0]}` : h.id,
+        text: h.claim || "",
+        note: h.evidence || "",
+        cids: h.citation_ids || [],
+      };
+    }),
   ];
 
   const rejectedItems = [
@@ -517,7 +526,11 @@ function renderRunHeader() {
     ...activeHyps
       .filter((h) => ["pending", "deferred", "stale"].includes(h.status))
       .map((h) => {
-        const stLbl = h.status === "deferred" ? "暂放" : h.status === "stale" ? "搁置" : (h.retry_priority ? "优先重验" : "待验");
+        const demoted = Number(h.demote_count || 0) > 0;
+        const stLbl = h.status === "deferred" ? "暂放"
+          : h.status === "stale" ? (demoted ? "下架搁置" : "搁置")
+          : demoted ? "标疑下架"
+          : (h.retry_priority ? "优先重验" : "待验");
         const att = h.attempts ? ` ${h.attempts}/${h.max_attempts || 3}` : "";
         return {
           tag: `${h.id} ${stLbl}${att}`,
@@ -588,11 +601,14 @@ function renderRunHeader() {
   if (prevNo) state.reviewScrollNo = prevNo.scrollTop;
   if (prevMid) state.reviewScrollMid = prevMid.scrollTop;
 
-  const revHtml = activeRevisions.length
-    ? `<div class="rev-strip" title="外侧老师对动态证据账本的修订审计记录">
-        <strong>动态账本修订（${activeRevisions.length}）</strong>：${activeRevisions.slice(-4).map((r) => {
-          const mapOp = { merge: "合并", demote: "降级待复核", replace: "替换修正", rehabilitate: "平反解封" };
-          const opName = mapOp[r.op] || r.op;
+  const opLabels = { merge: "合并", demote: "下架", replace: "修正", rehabilitate: "平反", recheck: "复核" };
+  const revCounts = {};
+  for (const r of revChanges) revCounts[r.op] = (revCounts[r.op] || 0) + 1;
+  const revCountTxt = Object.entries(revCounts).map(([k, v]) => `${opLabels[k] || k}${v}`).join(" · ");
+  const revHtml = revChanges.length
+    ? `<div class="rev-strip" title="外侧老师对已有证据账本的实际修订（不含新增待验猜测）">
+        <strong>账本改动（${revChanges.length}：${esc(revCountTxt)}）</strong>：${revChanges.slice(-6).map((r) => {
+          const opName = opLabels[r.op] || r.op;
           const target = r.target_id || (r.target_ids || []).join("+") || r.pattern || "";
           return `[${esc(opName)} ${esc(target)}${(r.citation_ids || []).length ? ` (${esc(r.citation_ids.join(","))})` : ""}]`;
         }).join(" · ")}
@@ -851,13 +867,25 @@ function buildTimelineNodes(events) {
         fullSubline = `确凿反证 ${(d.citation_ids || []).join(",")}：${d.reason || ""}`;
         subline = `确凿反证 ${(d.citation_ids || []).join(",")}：${clip(d.reason || "", 90)}`;
       } else if (t === "mentor_review") {
-        const te = d.target_entity ? `指代目标：${d.target_entity} ｜ ` : "";
-        const gTxt = d.guidance ? `引导：${d.guidance}` : (d.reason || "当前处于正常探索/观察区间");
-        const opsTxt = (d.applied_ops || []).length ? ` ｜ 账本修订 ${d.applied_ops.length} 笔` : "";
-        const issTxt = (d.issues || []).length ? ` ｜ 问题：${d.issues.join("；")}` : "";
-        fullSubline = `${te}${gTxt}${opsTxt}${issTxt}`;
-        subline = clip(fullSubline, 110);
+        // MEN 卡片只展示实际改账本动作与额外干预/纠偏信息，不播报新增的待验猜测（propose）
+        const opNameMap = { merge: "合并", demote: "标疑下架", replace: "替换修正", rehabilitate: "平反", recheck: "关联复核" };
+        const changeOps = (d.applied_ops || []).filter((op) => op && op.op !== "propose");
+        const parts = [];
+        if (d.target_entity) parts.push(`指代目标：${d.target_entity}`);
+        if (changeOps.length) {
+          parts.push(`改动：${changeOps.map((op) => {
+            const tgt = op.target_id || (op.target_ids || []).join("+") || op.pattern || "";
+            return `${opNameMap[op.op] || op.op} ${tgt}`.trim();
+          }).join("、")}`);
+        }
+        if (d.guidance) parts.push(`动作/引导：${d.guidance}`);
+        else if (d.method_advice) parts.push(`检索建议：${d.method_advice}`);
+        if ((d.issues || []).length) parts.push(`问题(${d.issues.length})：${d.issues.join("；")}`);
+        if (!parts.length) parts.push(d.reason || "继续观察，无额外动作");
+        fullSubline = parts.join(" ｜ ");
+        subline = clip(fullSubline, 118);
       } else if (t === "ledger_revised") {
+        if (d.op === "propose") continue;
         fullSubline = `${d.reason || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""}`;
         subline = clip(fullSubline, 100);
       } else if (t === "hypothesis_added") {

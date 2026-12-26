@@ -5,7 +5,7 @@ import pytest
 
 from deepsearch_flow.graph import _build_live_checklist
 from deepsearch_flow.ledger import apply_ledger_ops, dependencies, next_id
-from deepsearch_flow.mentor import review_round
+from deepsearch_flow.mentor import dedupe_issues, review_round, update_issues
 from deepsearch_flow.schemas import HypothesisItem
 from deepsearch_flow.tools.citations import CitationRegistry
 
@@ -162,3 +162,32 @@ def test_merge_preserves_edges_and_ids_and_rejects_invalid_mutations():
     assert h[-1]["depends_on"] == ["H1"] and next_id(h[:-1], log) == "H5"
     assert {x["id"] for x in log[0]["before"]} == {"H1", "H4", "H5"}
     assert items[4]["depends_on"] == ["H4"] and dependencies(["H99"], items) is None
+
+
+def test_update_issues_dedupes_paraphrased_repeats_and_closes_normalized():
+    reg = registry()
+    prev = [
+        "事件发生年份尚未由“大型计算机在多所大学实验室应用”独立锁定；PDP-10 部署年份未证实",
+        "航天器命名年份与宇航员新类别年份不一致（1976 vs 1978）",
+    ]
+    # 换用「」引号、去空格与微调尾词后，不应重复累加；用标准化引号匹配应成功关闭
+    obj = {
+        "open_issues": [
+            "事件发生年份尚未由「大型计算机在多所大学实验室应用」独立锁定；PDP-10部署年份未证实",
+            "事件发生年份尚未由“大型计算机在多所大学实验室应用”这一线索独立锁定；PDP-10在多所大学实验室的部署年份未证实",
+            "完全不同的另一条新缺口：机构成立于哪一年尚无官方出处",
+        ],
+        "resolved_issues": [
+            {
+                "issue": "航天器命名年份与宇航员新类别年份不一致(1976 vs 1978)",
+                "citation_ids": ["C1"],
+                "reason": "已确认两个独立时间锚点",
+            }
+        ],
+    }
+    active, closed = update_issues(prev, obj, reg)
+    assert len(closed) == 1
+    assert len(active) == 2
+    assert any("PDP-10" in x for x in active)
+    assert any("机构成立于哪一年" in x for x in active)
+    assert len(dedupe_issues(active + [active[0].replace("“", "「").replace("”", "」")])) == 2

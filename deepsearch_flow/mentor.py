@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 
@@ -21,6 +22,7 @@ SHARED_RUBRIC_RULES = """统一选猜与方向决策标尺（Shared Rubric · �
 
 MENTOR_WATCH_PROMPT = """你是独立旁观老师。每轮轻量审查，和 Lead 共享证据标准，但不要替它重新做一遍计划。
 看原题、上轮遗留问题、本轮实际搜索和新增原文。哪条硬约束获得实质进展？旧结论是否被动摇？
+每轮顺手核对现有 `verified` 账本：发现后来证伪/矛盾/不够支撑的用 `demote` 下架或 `replace` 修正；发现两条或多条已证实结论表述同一实体或高度重复的用 `merge` 合并简化。
 网页、引用或已验证数量增加不等于推进。重复证明已知事实属于停滞。一次没搜到不是反证。
 只输出 JSON。on_track 取 on_track / ready_to_finish / stalled / drifting。
 cause 取 progress（有实质进展）、missing_evidence（缺证）、method_failure（检索手段失效）、
@@ -57,20 +59,59 @@ def previous_watch(reviews: list[dict]) -> dict:
     return next((r for r in reversed(reviews) if r.get("phase") == "watch"), {})
 
 
+_ISSUE_NOISE_RE = re.compile(r"[\s“”‘’\"'`「」『』()（）\[\]【】、，。；：！？.,;:!?—–\-/·|]+")
+
+
+def _issue_key(text: str) -> str:
+    return _ISSUE_NOISE_RE.sub("", str(text or "").casefold())
+
+
+def _is_dup_issue(a: str, b: str) -> bool:
+    ka, kb = _issue_key(a), _issue_key(b)
+    if not ka or not kb:
+        return False
+    if ka == kb:
+        return True
+    shorter, longer = (ka, kb) if len(ka) <= len(kb) else (kb, ka)
+    if len(shorter) >= 14 and shorter in longer:
+        return True
+    if len(ka) >= 6 and len(kb) >= 6:
+        ba = {ka[i:i + 2] for i in range(len(ka) - 1)}
+        bb = {kb[i:i + 2] for i in range(len(kb) - 1)}
+        if ba and bb and (len(ba & bb) / len(ba | bb)) >= 0.72:
+            return True
+    return False
+
+
+def dedupe_issues(values: list[str], limit: int = 8) -> list[str]:
+    """跨轮去重语义/表述高度重合的证据缺口（避免换引号或微调措辞后重复堆叠）。"""
+    out: list[str] = []
+    for raw in values:
+        txt = clean(raw)
+        if not txt:
+            continue
+        if not any(_is_dup_issue(txt, prev) for prev in out):
+            out.append(txt)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def update_issues(previous: list[str], obj: dict, citations: CitationRegistry) -> tuple[list[str], list[dict]]:
-    active = dict.fromkeys(previous)
+    active = dedupe_issues(list(previous), limit=12)
     closed = []
     for row in rows(obj.get("resolved_issues")):
         issue, reason = clean(row.get("issue")), clean(row.get("reason"))
         refs = ids(row.get("citation_ids")) or []
-        if issue in active and reason and valid_refs(citations, refs):
-            del active[issue]
-            closed.append(dict(issue=issue, reason=reason, citation_ids=refs))
+        if not issue or not reason or not valid_refs(citations, refs):
+            continue
+        matched = next((x for x in active if _is_dup_issue(x, issue)), None)
+        if matched is not None:
+            active = [x for x in active if x != matched]
+            closed.append(dict(issue=matched, reason=reason, citation_ids=refs))
     if isinstance(obj.get("open_issues"), list):
-        for value in obj["open_issues"][:8]:
-            if clean(value):
-                active[clean(value)] = None
-    return list(active), closed
+        active = dedupe_issues(active + [clean(v) for v in obj["open_issues"][:8] if clean(v)], limit=8)
+    return active, closed
 
 
 def _changed_roots(ops: list[dict]) -> set[str]:
