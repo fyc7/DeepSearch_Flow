@@ -6,9 +6,13 @@ from pathlib import Path
 from langchain_core.messages import AIMessage
 
 from deepsearch_flow.config import FlowConfig, GuardrailConfig, ModelSpec, RetrievalConfig
+from deepsearch_flow.events import TraceEmitter, load_trace_events
 from deepsearch_flow.graph import validate_evidence_chain
+from deepsearch_flow.middlewares import BudgetGuard
 from deepsearch_flow.runner import execute_run
-from deepsearch_flow.schemas import Document, SearchResult
+from deepsearch_flow.schemas import Document, HypothesisItem, ResearchBrief, SearchResult
+from deepsearch_flow.skills import SkillRegistry
+from deepsearch_flow.subagents import verify_hypothesis_item
 from deepsearch_flow.tools.citations import CitationRegistry
 from deepsearch_flow.tools.search_tool import MultiSourceSearcher
 from deepsearch_flow.workspace import RunWorkspace
@@ -29,27 +33,26 @@ class _FakeBoundLead:
                     '{"core_question":"找格斗手游","answer_format":"游戏名",'
                     '"hard_constraints":["腾讯代理格斗手游","武器与角色同名"],'
                     '"hypotheses":['
-                    '{"id":"H1","claim":"Riot FPS 为 Valorant 且存在 Bucky 别名重炮","mapped_constraint":"武器与角色同名","suggested_query":"Valorant Bucky 重炮"},'
-                    '{"id":"H2","claim":"武器是近战刀/匕首","mapped_constraint":"武器与角色同名","suggested_query":"Valorant melee knife"}'
-                    '],"plan_steps":["先核验猜测再推进"],"done_criteria":["全链实证"]}'
+                    '{"id":"H1","claim":"Riot FPS 为 Valorant 且 Bucky 别名重炮","mapped_constraint":"武器与角色同名","suggested_query":"Valorant Bucky 重炮"},'
+                    '{"id":"H2","claim":"武器是近战刀/匕首","mapped_constraint":"武器与角色同名","suggested_query":"Valorant melee knife"},'
+                    '{"id":"H3","claim":"应被简报阶段截断的第3条猜测","mapped_constraint":"腾讯代理格斗手游"}'
+                    '],"plan_steps":["2+1 节拍"],"done_criteria":["全链实证"]}'
                 )
             )
         if self.calls == 2:
-            # 同一轮同时发 2 个 verify_hypothesis + 4 个 task：
-            # verify_hypothesis 不占 subagent 并发配额（2 个全放行），task 仍受 max=3 硬截断（第 4 个被拦截）！
+            # 同一轮发 2 个 verify_hypothesis（底层用 verifier，不算 subagent_runs）+ 1 个独立避让 explorer + 超额第4个 task
             return AIMessage(
                 content="",
                 tool_calls=[
                     {"id": "vh1", "name": "verify_hypothesis", "args": {"hypothesis_id": "H1"}},
                     {"id": "vh2", "name": "verify_hypothesis", "args": {"hypothesis_id": "H2"}},
-                    {"id": "tk1", "name": "task", "args": {"agent_type": "explorer", "instruction": "查 Valorant 武器及别名", "context_mode": "isolated"}},
+                    {"id": "tk1", "name": "task", "args": {"agent_type": "explorer", "instruction": "盲区探索独立约束", "context_mode": "isolated"}},
                     {"id": "tk2", "name": "task", "args": {"agent_type": "explorer", "instruction": "slow_branch", "context_mode": "isolated"}},
                     {"id": "tk3", "name": "task", "args": {"agent_type": "verifier", "instruction": "核验星桥纪", "context_mode": "snapshot", "focus_entity": "星桥纪"}},
                     {"id": "tk4", "name": "task", "args": {"agent_type": "explorer", "instruction": "超额第4个任务", "context_mode": "isolated"}},
                 ],
             )
         if self.calls == 3:
-            # 故意缺一条约束提交 → 验证代码级证据链门禁拒收
             return AIMessage(
                 content="",
                 tool_calls=[
@@ -115,7 +118,6 @@ class _FakeResumeLead:
 
 class _FakeFlash:
     def bind_tools(self, tools):
-        self._bound = tools
         return self
 
     async def ainvoke(self, messages):
@@ -123,31 +125,23 @@ class _FakeFlash:
         if "slow_branch" in text:
             await asyncio.sleep(2.0)
             return AIMessage(content='{"summary":"too late"}')
-        if "猜测核验员" in text:
-            if "(H2)" in text:
-                return AIMessage(
-                    content='{"status":"discarded","conflict_confirmed":true,"rejected_pattern":"Valorant melee knife 同名重炮","evidence":"原文明确否认近战刀名与目标角色相同","citation_ids":["C1"],"rewrite_queries":[]}'
-                )
-            return AIMessage(
-                content='{"status":"verified","conflict_confirmed":false,"evidence":"原文证实 Bucky 早期译作重炮","citation_ids":["C1"],"rewrite_queries":[]}'
-            )
         if "搜索结果重排过滤器" in text:
             return AIMessage(content='[{"index":1,"score":9.5,"reason":"权威条目"}]')
         if "严谨的事实提取专家" in text:
             return AIMessage(
                 content='{"relevant":true,"bullets":["Valorant 霰弹枪 Bucky 国服称雄鹿，早期称重炮"],"aliases":["Bucky: 雄鹿 / 重炮"],"quotes":["Bucky 在中文语境中称雄鹿，早期译作重炮。"]}'
             )
-        if "请立即停止调用任何工具" in text:
-            return AIMessage(
-                content='{"summary":"强制总结保留已收集证据","candidates":["雄鹿"],"aliases":{"Bucky":["雄鹿","重炮"]},"citation_ids":["C1"]}'
-            )
         if any(getattr(m, "type", "") == "tool" for m in messages):
-            if "verifier" in text:
+            if "待验猜测 H2" in text:
                 return AIMessage(
-                    content='{"verdict":"supported","summary":"核验通过，含重炮角色 [C1]","candidates":["星桥纪"],"aliases":{"Bucky":["重炮"]},"citation_ids":["C1"]}'
+                    content='{"verdict":"rejected","conflict_confirmed":true,"rejected_pattern":"Valorant melee knife 同名重炮","summary":"原文明确否认近战刀名与目标角色相同","candidates":[],"aliases":{},"citation_ids":["C1"],"rewrite_queries":[]}'
+                )
+            if "待验猜测 H1" in text or "verifier" in text:
+                return AIMessage(
+                    content='{"verdict":"supported","conflict_confirmed":false,"summary":"verifier 深度核验通过，Bucky 早期译名重炮 [C1]","candidates":["星桥纪"],"aliases":{"Bucky":["重炮"]},"citation_ids":["C1"],"rewrite_queries":[]}'
                 )
             return AIMessage(
-                content='{"summary":"发现 Bucky/雄鹿/重炮 对应关系","candidates":["雄鹿"],"aliases":{"Bucky":["雄鹿","重炮"]},"citation_ids":["C1"]}'
+                content='{"summary":"探索盲区完成","candidates":["雄鹿"],"aliases":{"Bucky":["雄鹿","重炮"]},"citation_ids":["C1"]}'
             )
         return AIMessage(
             content="",
@@ -195,7 +189,7 @@ def test_evidence_chain_gate():
     assert ok_good is True and not issues_good
 
 
-async def test_hypothesis_verify_outside_subagent_limit_and_resume(tmp_path: Path):
+async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path: Path):
     cfg = FlowConfig(
         lead_model=ModelSpec(model="fake-lead", api_key="k", base_url="http://x"),
         flash_model=ModelSpec(model="fake-flash", api_key="k", base_url="http://x"),
@@ -225,15 +219,22 @@ async def test_hypothesis_verify_outside_subagent_limit_and_resume(tmp_path: Pat
     assert summary.exact_match is True
     assert summary.citation_ok is True
     assert summary.chain_complete is True
-    # 2 条 verify_hypothesis 全额执行且不算进 subagent_runs；4 条 task 中第 4 条被并发限流截断，subagent_runs == 3
+    # 简报阶段只留 ≤2 条正交猜测；2 条 verifier 核验不算 subagent_runs；4 条 task 中第 4 条被限流截断
+    assert len(summary.hypotheses) == 2
     assert summary.hypothesis_checks == 2
     assert summary.subagent_runs == 3
-    hyp_map = {h["id"]: h["status"] for h in summary.hypotheses}
-    assert hyp_map == {"H1": "verified", "H2": "discarded"}
+    assert {h["id"]: h["status"] for h in summary.hypotheses} == {"H1": "verified", "H2": "discarded"}
+    assert any("Valorant melee knife" in x.get("pattern", "") for x in summary.rejected_clues)
 
     ws = RunWorkspace(cfg.runs_dir, "base_run")
-    slow_art = ws.load_subagent_artifact("r1_s2_exp")
-    assert slow_art is not None and slow_art["result"]["status"] == "timed_out"
+    events = load_trace_events(ws.trace_path)
+    # 验证运行中实时发出 progress_snapshot（供 UI 边跑边展示约束/猜测绿灯）
+    snaps = [e for e in events if e.get("type") == "progress_snapshot"]
+    assert len(snaps) >= 2
+    # 验证独立 explorer 收到了本轮 2 条猜测作为临时避让范围
+    exp_starts = [e for e in events if e.get("type") == "subagent_start" and e.get("data", {}).get("agent_type") == "explorer"]
+    assert exp_starts and len(exp_starts[0]["data"]["avoid_scope"]) == 2
+    assert ws.load_subagent_artifact("r1_s2_exp")["result"]["status"] == "timed_out"
 
     resumed = await execute_run(
         cfg=cfg,
@@ -251,25 +252,23 @@ async def test_hypothesis_verify_outside_subagent_limit_and_resume(tmp_path: Pat
     assert resumed.status == "completed"
     assert resumed.chain_complete is True
     assert resumed.hypothesis_checks == 2
-    assert (tmp_path / "runs" / "base_run" / "meta.json").exists()
-    # 确认确凿反证 H2 已进入全局已证伪死胡同清单
-    assert any("Valorant melee knife" in x.get("pattern", "") for x in summary.rejected_clues)
 
 
 async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
-    """验证：① 无确凿冲突引用时代码拦截 discarded 误杀；② 返回改写查询；③ 尝试满 3 次转 stale 而非 discarded。"""
-    from deepsearch_flow.schemas import HypothesisItem
-    from deepsearch_flow.subagents import verify_hypothesis_item
-    from deepsearch_flow.middlewares import BudgetGuard
+    """验证：① 无确凿冲突引用时代码拦截 rejected 误杀；② 保留改写查询；③ 尝试满 3 次转 stale 而非 discarded。"""
+    class _NoProofRejectFlash:
+        def bind_tools(self, tools):
+            return self
 
-    class _NoProofDiscardFlash:
         async def ainvoke(self, messages):
-            return AIMessage(
-                content='{"status":"discarded","conflict_confirmed":false,"evidence":"某款游戏里没查到","citation_ids":[],"rewrite_queries":["腾讯 格斗手游 角色 重炮","Valorant 译名 重炮"]}'
-            )
+            if any(getattr(m, "type", "") == "tool" for m in messages):
+                return AIMessage(
+                    content='{"verdict":"rejected","conflict_confirmed":false,"summary":"某款游戏里没查到","candidates":[],"aliases":{},"citation_ids":[],"rewrite_queries":["腾讯 格斗手游 角色 重炮","Valorant 译名 重炮"]}'
+                )
+            return AIMessage(content="", tool_calls=[{"id": "w1", "name": "web_search", "args": {"query": "q1"}}])
 
     ws = RunWorkspace(tmp_path / "runs", "gate_test")
-    em = __import__("deepsearch_flow.events", fromlist=["TraceEmitter"]).TraceEmitter(ws.trace_path, "gate_test")
+    em = TraceEmitter(ws.trace_path, "gate_test")
     cfg = FlowConfig(
         lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
         flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
@@ -282,23 +281,28 @@ async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
     )
     cits = CitationRegistry()
     budget = BudgetGuard(cfg.guardrails)
+    skills = SkillRegistry(cfg.skills_dir)
+    brief = ResearchBrief(hard_constraints=["H"])
     h = HypothesisItem(id="H9", claim="待核猜测", max_attempts=3)
 
     h1, _, _, rej1 = await verify_hypothesis_item(
-        hypothesis=h, query="q1", question="Q", cfg=cfg, flash_llm=_NoProofDiscardFlash(),
-        searcher=searcher, fetcher=_FakeFetcher(), citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
+        hypothesis=h, query="q1", question="Q", brief=brief, snapshot_summary="", known_aliases={},
+        cfg=cfg, flash_llm=_NoProofRejectFlash(), searcher=searcher, fetcher=_FakeFetcher(), skills=skills,
+        citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
     )
     assert h1.status == "pending" and h1.attempts == 1 and rej1 is None
     assert len(h1.rewrite_queries) == 2
 
     h2, _, _, rej2 = await verify_hypothesis_item(
-        hypothesis=h1, query="q2", question="Q", cfg=cfg, flash_llm=_NoProofDiscardFlash(),
-        searcher=searcher, fetcher=_FakeFetcher(), citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
+        hypothesis=h1, query="q2", question="Q", brief=brief, snapshot_summary="", known_aliases={},
+        cfg=cfg, flash_llm=_NoProofRejectFlash(), searcher=searcher, fetcher=_FakeFetcher(), skills=skills,
+        citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
     )
     assert h2.status == "pending" and h2.attempts == 2 and rej2 is None
 
     h3, _, _, rej3 = await verify_hypothesis_item(
-        hypothesis=h2, query="q3", question="Q", cfg=cfg, flash_llm=_NoProofDiscardFlash(),
-        searcher=searcher, fetcher=_FakeFetcher(), citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
+        hypothesis=h2, query="q3", question="Q", brief=brief, snapshot_summary="", known_aliases={},
+        cfg=cfg, flash_llm=_NoProofRejectFlash(), searcher=searcher, fetcher=_FakeFetcher(), skills=skills,
+        citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
     )
     assert h3.status == "stale" and h3.attempts == 3 and rej3 is None

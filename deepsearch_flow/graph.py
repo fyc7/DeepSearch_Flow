@@ -65,7 +65,7 @@ class FlowState(TypedDict, total=False):
 BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把原题拆成两部分，**严禁把自己的猜测混进硬约束里**：
 
 1. `hard_constraints`：**只读铁律**，必须忠实保留原题字面表述，绝不私自窄化或替换成某个特例名词。
-2. `hypotheses`：可以凭经验提出 2～5 条**待验猜测**（用来加速破局，系统会默认全部标为 `pending`，核验通过前绝不当事实用）。
+2. `hypotheses`：先梳理候选空间，**只挑选最多 2 条「最有可能 + 排除范围最不重合（期望信息增益最大 / 剩余信息熵最小）」的待验猜测**，默认标 `pending`。
 
 问题：{question}
 
@@ -75,25 +75,26 @@ BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把�
   "answer_format": "短客观答案格式要求",
   "hard_constraints": ["忠实于原题的硬约束1", "硬约束2"],
   "hypotheses": [
-    {{"id": "H1", "claim": "待验猜测陈述", "mapped_constraint": "对应哪条硬约束", "suggested_query": "建议核验查询词"}}
+    {{"id": "H1", "claim": "高概率方向1", "mapped_constraint": "对应硬约束", "suggested_query": "建议核验查询词"}},
+    {{"id": "H2", "claim": "与H1尽量正交不重合的高概率方向2", "mapped_constraint": "对应硬约束", "suggested_query": "建议核验查询词"}}
   ],
-  "plan_steps": ["推进步骤1", "推进步骤2"],
+  "plan_steps": ["2 条互补猜测核验 + 1 条避让猜测的盲区探索", "根据返回结果再重新梳理下一轮 2+1"],
   "done_criteria": ["全部硬约束均有原文引用实证闭合"]
 }}"""
 
 LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 你的目标是用可核验的完整证据链找到**唯一短客观答案**。
 
-核心工作原则：
-1. **始终忠实于 `hard_constraints`（只读铁律）**：`hypotheses` 里的内容只是**待验猜测**。在某条 `H#` 变成 `verified` 之前，**严禁把它当成已知前提塞进下游搜索条件**；如果被标 `discarded`，立刻放弃该方向。
-2. **优先用轻量 `verify_hypothesis` 核验猜测（不占 subagent 并发名额！）**：
-   - `verify_hypothesis(hypothesis_id, query="")` 可以并发调用，且**不计入子代理数量上限**；
-   - **优先重试**：若下方有标注 `retry_priority=true`（因搜索源报错/超时未决）或附带 `rewrite_queries`（改写/扩展查询）的 `pending` 猜测，**优先用改写词重试核验**，避免遗忘；
-   - 也可以在运行中调用 `add_hypothesis` 登记新猜测再核验。
-   - **只有确凿冲突 `[C#]` 才会记入「已证伪死胡同清单」**；若猜测已达到 3 次仍未决会转为 `stale`（搁置 ≠ 证伪）。
+核心工作原则（**2 + 1 信息增益节拍**）：
+1. **始终忠实于 `hard_constraints`（只读铁律）**：`hypotheses` 只是**待验猜测**。在变成 `verified` 之前，严禁当成下游前提。
+2. **每轮「最多 2 条正交高增益猜测（`verify_hypothesis`）+ 1 条盲区探索（`explorer`）」**：
+   - 先梳理当前已知信息，挑选**最多 2 条最有可能、且覆盖范围最不重合（验证后剩余信息熵最小）**的待验猜测，调用 `verify_hypothesis(hypothesis_id, query="")`（**底层由深度 `verifier` 子代理执行，不计入 `subagent` 并发数量限制；单轮代码上限 2 条**）；
+   - 若有标注 `retry_priority=true` 或含 `rewrite_queries` 的 `pending` 猜测，优先纳入本轮核验；
+   - **同时必派 1 个 `explorer` 子代理**（代码会自动把本轮正在核验的 2 条猜测作为「临时避让范围」传给它），专攻猜测之外的盲区或另一端独立硬约束；
+   - 等这一轮“2 验 + 1 探”全部返回后，根据新证据与 `rejected_clues` 重新梳理，按需 `add_hypothesis` 补充下一轮最多 2 条新猜测。
 3. **两类专职子代理（调用 `task`，单轮最多并发 {max_conc} 个）**：
-   - `explorer`：宽搜、枚举候选、收集跨语种/跨地区实证别名（解耦未证实前提，只传本端已证实的硬约束，最后再交叉对撞）。
-   - `verifier`：当已有候选满足**多项强约束**时，优先派 `verifier` 逐条对照原题硬约束做独立反向核验。
+   - `explorer`：宽搜、枚举候选、收集跨语种/跨地区实证别名（解耦未证实前提，只传本端已证实的硬约束）。
+   - `verifier`：也可直接派 `verifier` 独立核验强候选是否满足全部硬约束。
    - `context_mode`：默认 `"isolated"`；前序背景较复杂时用 `"snapshot"`。
 4. **证据链完备性门禁（硬约束）**：
    - 注意 `source_errors`：若是搜索源报错导致 0 条，换词重试，不当作“不存在”。
@@ -203,6 +204,78 @@ def validate_evidence_chain(
         issues.append("顶层 citation_ids 中缺少已登记的有效引用")
 
     return (len(issues) == 0), issues, normalized
+
+
+def _build_live_checklist(
+    hard_constraints: list[str],
+    hypotheses: list[dict[str, Any]],
+    existing: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """生成运行中实时展示的硬约束核对条（优先使用终审结果，运行中由已核实猜测实时点亮）。"""
+    if existing:
+        return existing
+    out: list[dict[str, Any]] = []
+    for hc in hard_constraints:
+        matched = next(
+            (
+                h
+                for h in hypotheses
+                if h.get("status") == "verified"
+                and h.get("citation_ids")
+                and (
+                    (h.get("mapped_constraint") or "").strip() == hc.strip()
+                    or (h.get("mapped_constraint") and h.get("mapped_constraint") in hc)
+                    or (hc[:10] and hc[:10] in (h.get("mapped_constraint") or ""))
+                )
+            ),
+            None,
+        )
+        if matched:
+            out.append(
+                {
+                    "constraint": hc,
+                    "status": "verified",
+                    "evidence": str(matched.get("evidence") or "")[:160],
+                    "citation_id": str((matched.get("citation_ids") or [""])[0]),
+                }
+            )
+        else:
+            out.append({"constraint": hc, "status": "unverified", "evidence": "核验中 / 待闭环", "citation_id": ""})
+    return out
+
+
+def _emit_progress_snapshot(
+    *,
+    emitter: TraceEmitter,
+    brief_dict: dict[str, Any],
+    hypotheses: list[dict[str, Any]],
+    rejected_clues: list[dict[str, Any]],
+    existing_checklist: list[dict[str, Any]],
+    budget: BudgetGuard,
+    tokens: TokenTotals,
+    metrics: dict[str, int],
+) -> None:
+    hard_constraints = brief_dict.get("hard_constraints") or []
+    checklist = _build_live_checklist(hard_constraints, hypotheses, existing_checklist)
+    emitter.emit(
+        "progress_snapshot",
+        parent_id="lead",
+        agent="system",
+        title="进度快照",
+        status="muted",
+        data={
+            "constraint_checklist": checklist,
+            "hypotheses": hypotheses,
+            "rejected_clues": rejected_clues,
+            "lead_steps": budget.lead_steps,
+            "total_tool_calls": budget.tool_calls,
+            "subagent_runs": metrics["subagent_runs"],
+            "hypothesis_checks": metrics["hypothesis_checks"],
+            "source_error_events": metrics["source_error_events"],
+            "tokens": tokens.model_dump(),
+            "elapsed_ms": int(budget.elapsed_s * 1000),
+        },
+    )
 
 
 @tool("task")
@@ -355,7 +428,7 @@ def build_flow_runtime(
         parsed = _parse_json_dict(raw) or {}
 
         hyps: list[HypothesisItem] = []
-        for idx, item in enumerate(parsed.get("hypotheses") or [], start=1):
+        for idx, item in enumerate((parsed.get("hypotheses") or [])[:2], start=1):
             if not isinstance(item, dict):
                 continue
             claim = str(item.get("claim") or "").strip()
@@ -403,6 +476,16 @@ def build_flow_runtime(
             data=brief.model_dump(),
         )
         _checkpoint("01_after_brief", {**state, **out}, next_node="lead_agent")
+        _emit_progress_snapshot(
+            emitter=emitter,
+            brief_dict=out["brief"],
+            hypotheses=out["hypotheses"],
+            rejected_clues=out["rejected_clues"],
+            existing_checklist=[],
+            budget=budget,
+            tokens=tokens,
+            metrics=metrics,
+        )
         return out
 
     async def lead_agent_node(state: FlowState) -> dict[str, Any]:
@@ -663,8 +746,40 @@ def build_flow_runtime(
                 )
             )
 
-        # 并发执行：轻量猜测核验（不计入 subagent_runs、不受 SubagentLimit 并发限制）+ 保留的 task() 子代理
+        # 2+1 信息增益节拍：单轮 verify_hypothesis 硬上限 2 条（底层用深度 verifier 子代理，不占 SubagentLimit 配额）
+        kept_verify_calls = verify_calls[:2]
+        dropped_verify_calls = verify_calls[2:]
+        if dropped_verify_calls:
+            emitter.emit(
+                "middleware_block",
+                parent_id=span_id,
+                agent="lead",
+                title=f"猜测核验单轮限流：保留信息增益最高的 2 条，暂缓 {len(dropped_verify_calls)} 条",
+                status="warn",
+                data={"kept": len(kept_verify_calls), "dropped": len(dropped_verify_calls)},
+            )
+            for tc in dropped_verify_calls:
+                new_tool_msgs.append(
+                    ToolMessage(
+                        tool_call_id=str(tc.get("id") or "dropped_hyp"),
+                        name="verify_hypothesis",
+                        content=json.dumps(
+                            {"ok": False, "reason": "按 2+1 节拍每轮最多并发核验 2 条最正交的高增益猜测，本条留待下轮重新梳理。"},
+                            ensure_ascii=False,
+                        ),
+                    )
+                )
+
+        # 提取本轮正在核验的 2 条猜测作为临时避让范围，传给同批独立 explorer 专攻盲区
         hyp_by_id = {h["id"]: HypothesisItem.model_validate(h) for h in hypotheses if h.get("id")}
+        avoid_scope: list[str] = []
+        for tc in kept_verify_calls:
+            hid = str((tc.get("args") or {}).get("hypothesis_id") or "").strip().upper()
+            item = hyp_by_id.get(hid)
+            if item is not None:
+                avoid_scope.append(f"[{item.id}] {item.claim}")
+
+        # 并发执行：≤2 条 verifier 猜测核验（不计 subagent_runs、不占 SubagentLimit）+ 独立 explorer/verifier 子代理
         brief_obj = ResearchBrief.model_validate({**brief_dict, "hypotheses": hypotheses})
 
         async def _run_verify(tc: dict[str, Any]):
@@ -679,15 +794,21 @@ def build_flow_runtime(
                 hypothesis=item,
                 query=q_hint,
                 question=state["question"],
+                brief=brief_obj,
+                snapshot_summary=state.get("summary_text") or "",
+                known_aliases=known_aliases,
                 cfg=cfg,
                 flash_llm=flash_llm,
                 searcher=searcher,
                 fetcher=fetcher,
+                skills=skills,
                 citations=citations,
                 workspace=workspace,
                 emitter=emitter,
                 budget=budget,
                 token_sink=_add_tokens,
+                rejected_clues=rejected_clues,
+                cancel_event=cancel_event,
             )
             return ("hyp", tc_id, updated, errs, als, rej)
 
@@ -701,7 +822,7 @@ def build_flow_runtime(
             if cmode not in ("isolated", "snapshot"):
                 cmode = "isolated"
             budget.consume_tools(1)
-            res = await run_subagent(
+            res, _extra = await run_subagent(
                 task_id=f"r{round_no}_s{idx}_{atype[:3]}",
                 agent_type=atype,
                 instruction=str(args.get("instruction") or ""),
@@ -722,11 +843,12 @@ def build_flow_runtime(
                 budget=budget,
                 token_sink=_add_tokens,
                 rejected_clues=rejected_clues,
+                avoid_scope=avoid_scope if atype == "explorer" else None,
                 cancel_event=cancel_event,
             )
             return ("task", tc_id, res)
 
-        coros = [_run_verify(tc) for tc in verify_calls] + [
+        coros = [_run_verify(tc) for tc in kept_verify_calls] + [
             _spawn_task(i, tc) for i, tc in enumerate(limited.kept_task_calls, start=1)
         ]
         if coros:
@@ -815,6 +937,16 @@ def build_flow_runtime(
             f"{round_no + 1:02d}_after_lead_r{round_no}",
             {**state, **out},
             next_node="finalize_answer" if done_flag else "lead_agent",
+        )
+        _emit_progress_snapshot(
+            emitter=emitter,
+            brief_dict=brief_dict,
+            hypotheses=hypotheses,
+            rejected_clues=rejected_clues,
+            existing_checklist=constraint_checklist,
+            budget=budget,
+            tokens=tokens,
+            metrics=metrics,
         )
         return out
 

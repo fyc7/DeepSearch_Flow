@@ -249,6 +249,21 @@ function renderRunHeader() {
   }
   tb.classList.remove("hidden");
   const m = d.meta;
+  // 运行中若 meta.json 尚未落盘最终字段，从最新 progress_snapshot SSE 事件实时读取！
+  const liveSnap = [...(d.events || [])].reverse().find((e) => e.type === "progress_snapshot")?.data || null;
+  const activeChecklist = (m.constraint_checklist || []).length
+    ? m.constraint_checklist
+    : (liveSnap?.constraint_checklist || []);
+  const activeHyps = (m.hypotheses || []).length
+    ? m.hypotheses
+    : (liveSnap?.hypotheses || []);
+  const liveTokens = m.tokens?.total_tokens || liveSnap?.tokens?.total_tokens || 0;
+  const liveLeadSteps = m.lead_steps || liveSnap?.lead_steps || 0;
+  const liveSubRuns = m.subagent_runs || liveSnap?.subagent_runs || 0;
+  const liveHypChecks = m.hypothesis_checks || liveSnap?.hypothesis_checks || 0;
+  const liveSrcErrs = m.source_error_events || liveSnap?.source_error_events || 0;
+  const liveElapsed = m.elapsed_ms || liveSnap?.elapsed_ms || 0;
+
   const em = m.exact_match === true ? `<span class="badge b-ok">EM 匹配 ✓</span>`
     : m.exact_match === false ? `<span class="badge b-err">EM 不符 ✗</span>` : "";
   const chain = m.chain_complete === true
@@ -259,16 +274,18 @@ function renderRunHeader() {
   const cit = m.citation_ok ? `<span class="badge b-ok">引用可核验</span>` : `<span class="badge b-muted">引用待核</span>`;
   const gt = m.ground_truth ? `<span style="color:var(--text-muted);font-size:12px;">参考答案：<code>${esc(m.ground_truth)}</code></span>` : "";
 
-  const checklistHtml = (m.constraint_checklist || []).length
-    ? `<div class="checklist-strip">${m.constraint_checklist.map((c) => {
+  const checklistHtml = activeChecklist.length
+    ? `<div class="checklist-strip">${activeChecklist.map((c) => {
         const ok = c.status === "verified";
+        const cls = ok ? "ok" : (m.status === "running" ? "" : "no");
+        const icon = ok ? "✓" : (m.status === "running" ? "·" : "✗");
         const cid = c.citation_id ? ` [${esc(c.citation_id)}]` : "";
-        return `<span class="chk-pill ${ok ? "ok" : "no"}" title="${esc(c.evidence)}">${ok ? "✓" : "✗"} ${esc((c.constraint || "").slice(0, 26))}${cid}</span>`;
+        return `<span class="chk-pill ${cls}" title="${esc(c.evidence)}">${icon} ${esc((c.constraint || "").slice(0, 26))}${cid}</span>`;
       }).join("")}</div>`
     : "";
 
-  const hypHtml = (m.hypotheses || []).length
-    ? `<div class="checklist-strip">${m.hypotheses.map((h) => {
+  const hypHtml = activeHyps.length
+    ? `<div class="checklist-strip">${activeHyps.map((h) => {
         const cls = h.status === "verified" ? "ok" : h.status === "discarded" ? "no" : "";
         const icon = h.status === "verified" ? "✓" : h.status === "discarded" ? "✗" : h.status === "stale" ? "⏸" : (h.retry_priority ? "↻" : "·");
         const att = h.attempts ? ` ${h.attempts}/${h.max_attempts || 3}` : "";
@@ -290,12 +307,12 @@ function renderRunHeader() {
     ${checklistHtml}
     ${hypHtml}
     <div class="rh-stats">
-      <span>耗时 ${fmtMs(m.elapsed_ms)}</span>
-      <span>Tokens ${fmtTok(m.tokens?.total_tokens)}</span>
-      <span>Lead ${m.lead_steps || 0} 轮</span>
-      <span>子代理 ${m.subagent_runs || 0} 次</span>
-      <span>猜测核验 ${m.hypothesis_checks || 0} 次（不计子代理上限）</span>
-      <span>搜索报错 ${m.source_error_events || 0}</span>
+      <span>耗时 ${fmtMs(liveElapsed)}</span>
+      <span>Tokens ${fmtTok(liveTokens)}</span>
+      <span>Lead ${liveLeadSteps} 轮</span>
+      <span>子代理 ${liveSubRuns} 次</span>
+      <span>猜测核验 ${liveHypChecks} 次（不计子代理上限）</span>
+      <span>搜索报错 ${liveSrcErrs}</span>
       ${m.resumed_from_step ? `<span>续跑自 ${esc(m.resumed_from_step)}</span>` : ""}
     </div>
   `;
@@ -351,9 +368,43 @@ function buildTimelineNodes(events) {
       continue;
     }
 
-    // 属于某子代理的内部子事件 → 收进该隔间 children（点击才展开）
+    // 属于某子代理或 hyp:H# verifier 的内部子事件 → 收进该隔间 children（点击才展开）
     if (ag.includes(":") && subGroups.has(ag)) {
       subGroups.get(ag).children.push(ev);
+      continue;
+    }
+    if (ag.startsWith("hyp:") && t !== "hypothesis_verified") {
+      if (!subGroups.has(ag)) {
+        subGroups.set(ag, {
+          kind: "subagent",
+          id: ag,
+          seq: ev.seq,
+          agent: ag,
+          title: `猜测核验 ${ag.slice(4)} (verifier 运行中…)`,
+          subline: "独立 verifier 子代理执行中…",
+          status: "running",
+          verdict: null,
+          offset_ms: ev.offset_ms || 0,
+          elapsed_ms: null,
+          children: [],
+          endSeq: ev.seq,
+        });
+        nodes.push(subGroups.get(ag));
+      }
+      subGroups.get(ag).children.push(ev);
+      continue;
+    }
+    if (t === "hypothesis_verified" && subGroups.has(ag)) {
+      const grp = subGroups.get(ag);
+      grp.title = ev.title;
+      grp.status = d.status || ev.status;
+      grp.elapsed_ms = ev.elapsed_ms;
+      grp.offset_ms = ev.offset_ms || grp.offset_ms;
+      grp.endSeq = ev.seq;
+      const rw = (d.rewrite_queries || []).length ? ` ｜ 改写建议: ${d.rewrite_queries.join(" / ")}` : "";
+      const prio = d.retry_priority ? " [优先重试]" : "";
+      grp.subline = `${d.evidence || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""}${prio}${rw}`;
+      subGroups.delete(ag); // 允许下一轮重试新建独立卡片
       continue;
     }
 
