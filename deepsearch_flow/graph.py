@@ -65,7 +65,7 @@ class FlowState(TypedDict, total=False):
 BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把原题拆成两部分，**严禁把自己的猜测混进硬约束里**：
 
 1. `hard_constraints`：**只读铁律**，必须忠实保留原题字面表述，绝不私自窄化或替换成某个特例名词。
-2. `hypotheses`：先梳理候选空间，**只挑选最多 2 条「最有可能 + 排除范围最不重合（期望信息增益最大 / 剩余信息熵最小）」的待验猜测**，默认标 `pending`。
+2. `hypotheses`：**必须渐进式、原子化！** 严禁一次性把整条多跳链或多个约束全打包进一条猜想里。请只挑选 **最多 2 条「单一最小一步（1 个实体 + 1 个事实/关系）+ 最有可能 + 覆盖范围最不重合」** 的待验猜测，默认标 `pending`（核实后再逐步推进下一步）。
 
 问题：{question}
 
@@ -87,8 +87,9 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 
 核心工作原则（**2 + 1 信息增益节拍**）：
 1. **始终忠实于 `hard_constraints`（只读铁律）**：`hypotheses` 只是**待验猜测**。在变成 `verified` 之前，严禁当成下游前提。
-2. **每轮「最多 2 条正交高增益猜测（`verify_hypothesis`）+ 1 条盲区探索（`explorer`）」**：
-   - 先梳理当前已知信息，挑选**最多 2 条最有可能、且覆盖范围最不重合（验证后剩余信息熵最小）**的待验猜测，调用 `verify_hypothesis(hypothesis_id, query="")`（**底层由深度 `verifier` 子代理执行，不计入 `subagent` 并发数量限制；单轮代码上限 2 条**）；
+2. **每轮「最多 2 条渐进式原子猜测（轻量快查 `verify_hypothesis`）+ 1 条盲区探索（`explorer`）」**：
+   - **猜想必须渐进式**：每条 `add_hypothesis` 只推进 **1 个最小原子事实**（例如先验“评分系统是 Elo”，绝不把“Elo + Riot + 腾讯 + 量子计算”全塞进同一句！）；
+   - 先梳理当前已知信息，挑选**最多 2 条最有可能、且覆盖范围最不重合**的待验猜测，调用 `verify_hypothesis(hypothesis_id, query="")`（**轻量级单次快查 + 1 次裁决，快且省预算，不计入 `subagent` 并发上限；单轮代码上限 2 条**）；
    - 若有标注 `retry_priority=true` 或含 `rewrite_queries` 的 `pending` 猜测，优先纳入本轮核验；
    - **同时必派 1 个 `explorer` 子代理**（代码会自动把本轮正在核验的 2 条猜测作为「临时避让范围」传给它），专攻猜测之外的盲区或另一端独立硬约束；
    - 等这一轮“2 验 + 1 探”全部返回后，根据新证据与 `rejected_clues` 重新梳理，按需 `add_hypothesis` 补充下一轮最多 2 条新猜测。
@@ -297,7 +298,7 @@ def verify_hypothesis_schema_tool(hypothesis_id: str, query: str = "") -> str:
 
 @tool("add_hypothesis")
 def add_hypothesis_schema_tool(claim: str, mapped_constraint: str = "", suggested_query: str = "") -> str:
-    """登记一条新的待验猜测（默认 pending），供后续 verify_hypothesis 核验。"""
+    """登记一条渐进式、单一原子事实的待验猜测（严禁打包多个约束！默认 pending），供后续轻量快查 verify_hypothesis。"""
     return ""
 
 

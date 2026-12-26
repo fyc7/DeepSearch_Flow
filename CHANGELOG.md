@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.6.2 (2026-12-26) — 渐进式原子猜想 + 切回轻量快查
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **渐进原子化**（`graph.py`）：强制 `hypotheses` 与 `add_hypothesis` 每次只提出单一最小原子事实，严禁打包多跳链。
+- **轻量快查**（`subagents.py`）：`verify_hypothesis_item` 切回单次 `execute_search_pipeline` + 1 次 `flash` 裁决（快且省预算），完整保留 2+1 节拍、`avoid_scope`、严格反证门禁、3 次 `stale`、部分落口 `deferred` 唤起与 `rejected_clues`。
+
+---
+
 ## v0.6.1 (2026-12-26) — 复合猜测部分证实落口与 `deferred` 自动唤起
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。

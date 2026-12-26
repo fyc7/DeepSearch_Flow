@@ -131,14 +131,18 @@ class _FakeFlash:
             return AIMessage(
                 content='{"relevant":true,"bullets":["Valorant 霰弹枪 Bucky 国服称雄鹿，早期称重炮"],"aliases":["Bucky: 雄鹿 / 重炮"],"quotes":["Bucky 在中文语境中称雄鹿，早期译作重炮。"]}'
             )
-        if any(getattr(m, "type", "") == "tool" for m in messages):
-            if "待验猜测 H2" in text:
+        if "轻量猜测核验员" in text:
+            if "(H2)" in text:
                 return AIMessage(
-                    content='{"verdict":"rejected","conflict_confirmed":true,"rejected_pattern":"Valorant melee knife 同名重炮","summary":"原文明确否认近战刀名与目标角色相同","candidates":[],"aliases":{},"citation_ids":["C1"],"rewrite_queries":[]}'
+                    content='{"verdict":"rejected","conflict_confirmed":true,"rejected_pattern":"Valorant melee knife 同名重炮","summary":"原文明确否认近战刀名与目标角色相同","citation_ids":["C1"],"rewrite_queries":[]}'
                 )
-            if "待验猜测 H1" in text or "verifier" in text:
+            return AIMessage(
+                content='{"verdict":"supported","conflict_confirmed":false,"summary":"轻量快查通过，Bucky 早期译名重炮 [C1]","citation_ids":["C1"],"rewrite_queries":[]}'
+            )
+        if any(getattr(m, "type", "") == "tool" for m in messages):
+            if "verifier" in text:
                 return AIMessage(
-                    content='{"verdict":"supported","conflict_confirmed":false,"summary":"verifier 深度核验通过，Bucky 早期译名重炮 [C1]","candidates":["星桥纪"],"aliases":{"Bucky":["重炮"]},"citation_ids":["C1"],"rewrite_queries":[]}'
+                    content='{"verdict":"supported","conflict_confirmed":false,"summary":"verifier 核验通过 [C1]","candidates":["星桥纪"],"aliases":{"Bucky":["重炮"]},"citation_ids":["C1"],"rewrite_queries":[]}'
                 )
             return AIMessage(
                 content='{"summary":"探索盲区完成","candidates":["雄鹿"],"aliases":{"Bucky":["雄鹿","重炮"]},"citation_ids":["C1"]}'
@@ -266,6 +270,10 @@ async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
                 return AIMessage(content='[{"index":1,"score":9.5,"reason":"权威"}]')
             if "严谨的事实提取专家" in text:
                 return AIMessage(content='{"relevant":true,"bullets":["Arpad Elo 为国际象棋创建 Elo"],"aliases":[],"quotes":["Arpad Elo created the Elo rating system for chess."]}')
+            if "轻量猜测核验员" in text:
+                return AIMessage(
+                    content='{"verdict":"rejected","conflict_confirmed":false,"summary":"某款游戏里没查到","citation_ids":[],"rewrite_queries":["腾讯 格斗手游 角色 重炮","Valorant 译名 重炮"]}'
+                )
             if any(getattr(m, "type", "") == "tool" for m in messages):
                 return AIMessage(
                     content='{"verdict":"rejected","conflict_confirmed":false,"summary":"某款游戏里没查到","candidates":[],"aliases":{},"citation_ids":[],"rewrite_queries":["腾讯 格斗手游 角色 重炮","Valorant 译名 重炮"]}'
@@ -325,6 +333,16 @@ async def test_partial_commit_splits_deferred_child(tmp_path: Path):
                 return AIMessage(content='[{"index":1,"score":9.5,"reason":"权威"}]')
             if "严谨的事实提取专家" in text:
                 return AIMessage(content='{"relevant":true,"bullets":["Arpad Elo 为国际象棋创建 Elo"],"aliases":[],"quotes":["Arpad Elo created the Elo rating system for chess."]}')
+            if "轻量猜测核验员" in text:
+                return AIMessage(
+                    content=(
+                        '{"verdict":"insufficient","conflict_confirmed":false,'
+                        '"confirmed_subclaim":"Arpad Elo 为国际象棋创建 Elo 评分系统",'
+                        '"remaining_subclaim":"Riot Games 英雄联盟使用 Elo 评分系统",'
+                        '"summary":"前半句已实证，后半句缺证","citation_ids":["C1"],'
+                        '"rewrite_queries":["Riot League of Legends Elo matchmaking"]}'
+                    )
+                )
             if any(getattr(m, "type", "") == "tool" for m in messages):
                 return AIMessage(
                     content=(

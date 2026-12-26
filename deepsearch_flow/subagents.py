@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""专职子代理与猜测核验器（v0.6.0）：
-- 猜测核验底层升级为深度 `verifier` 子代理（多轮查证 + 反向别名核验 + 独立隔间 + 超时隔离）
-- 保持：verify_hypothesis 不计入 subagent_runs，也不占 SubagentLimit 并发配额（单独受单轮 ≤2 条控制）
-- 保留：v0.5.0 严格反证删除门槛（conflict_confirmed + [C#]）、rewrite_queries、3 次未决转 stale、死胡同清单 rejected_clues
-- 新增：avoid_scope（临时避让范围，供同批独立探索 explorer 避开本轮 2 条猜测、覆盖盲区；≠ 永久拉黑）
+"""专职子代理与轻量猜测快查器（v0.6.2）：
+- 猜测核验切回轻量级快查（单次 execute_search_pipeline + 1 次 flash 裁决），快且省预算
+- 保持：不计入 subagent_runs、不占 SubagentLimit 并发配额（单独受单轮 ≤2 条控制）
+- 保留：v0.5.0 严格反证删除门槛 / rewrite_queries / 3 次 stale / rejected_clues + v0.6.1 部分落口 deferred 唤起
 """
 from __future__ import annotations
 
@@ -635,6 +634,25 @@ async def run_subagent(
     return result, extra_meta
 
 
+HYPOTHESIS_VERIFY_PROMPT = """你是严谨且高效的轻量猜测核验员。请仅依据下面这一轮真实检索证据，判断原子猜测是否成立。
+
+原题：{question}
+待验原子猜测 ({hid})：{claim}
+对应硬约束：{mapped_constraint}
+当前尝试次数：{attempts}/{max_attempts}
+
+检索回执与压缩证据：
+{evidence_json}
+
+判定规则（“没找到支持证据” ≠ “找到确凿反证”）：
+- `verified`：原文直接证实了该猜测（必须填真实有效的 citation_ids）。
+- `discarded`：**只有原文确凿反驳**时才允许判 discarded（须同时设 `conflict_confirmed: true`、填真实反证 `citation_ids` 与简短 `rejected_pattern`）。仅“某小范围内没找到”绝不准判 discarded！
+- `insufficient`：未证实也无确凿反证（含源报错/超时/仅查到部分）。若复合句中**已有一部分被 `[C#]` 直接证实**，把已证实部分填进 `confirmed_subclaim`、未证实部分填进 `remaining_subclaim`；同时在 `rewrite_queries` 里给 1～2 条改写/扩展查询。
+
+严格只输出 JSON（不要 markdown 代码块）：
+{{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "简洁中文依据（≤120字）", "citation_ids": ["C1"], "rewrite_queries": ["改写查询1"]}}"""
+
+
 async def verify_hypothesis_item(
     *,
     hypothesis: HypothesisItem,
@@ -656,53 +674,77 @@ async def verify_hypothesis_item(
     rejected_clues: Optional[list[dict[str, Any]]] = None,
     cancel_event: Optional[asyncio.Event] = None,
 ) -> tuple[HypothesisItem, dict[str, str], dict[str, list[str]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """用深度 `verifier` 子代理核验单条猜测（仍不计入 subagent_runs、不占 SubagentLimit 并发配额）。"""
+    """轻量级猜测快查：1 次检索流水线 + 1 次 flash 裁决（不计 subagent_runs、不占 SubagentLimit 配额）。"""
+    t0 = time.perf_counter()
     new_attempts = hypothesis.attempts + 1
     task_id = f"hyp_{hypothesis.id}_a{new_attempts}"
     agent_label = f"hyp:{hypothesis.id}"
-    hint = (query or hypothesis.suggested_query or "").strip()
-    instruction = (
-        f"请深度核验待验猜测 {hypothesis.id}：{hypothesis.claim}\n"
-        f"- 对应硬约束：{hypothesis.mapped_constraint or '详见原题'}\n"
-        f"- 尝试次数：{new_attempts}/{hypothesis.max_attempts}\n"
-        + (f"- 建议优先检索方向：{hint}\n" if hint else "")
-        + "只有原文确凿反驳时才可判 rejected 并设 conflict_confirmed=true；若仅未找到，请判 insufficient 并给出 rewrite_queries。"
-    )
-    res, extra = await run_subagent(
-        task_id=task_id,
-        agent_type="verifier",
-        instruction=instruction,
-        context_mode="snapshot" if snapshot_summary.strip() else "isolated",
-        focus_entity=hypothesis.claim[:48],
+    hint = (query or hypothesis.suggested_query or hypothesis.claim).strip()
+    seen_urls: set[str] = set()
+    source_errors_acc: dict[str, str] = {}
+
+    budget.consume_tools(1)
+    ev_json, cids, als = await execute_search_pipeline(
+        query=hint,
+        objective=f"轻量快查 {hypothesis.id}：{hypothesis.claim}",
         question=question,
-        brief=brief,
-        snapshot_summary=snapshot_summary,
-        known_aliases=known_aliases,
+        agent_label=agent_label,
+        parent_span_id=f"sub_{task_id}",
         cfg=cfg,
-        flash_llm=flash_llm,
         searcher=searcher,
         fetcher=fetcher,
-        skills=skills,
+        flash_llm=flash_llm,
         citations=citations,
         workspace=workspace,
         emitter=emitter,
-        budget=budget,
         token_sink=token_sink,
-        rejected_clues=rejected_clues,
-        agent_label_override=agent_label,
-        cancel_event=cancel_event,
+        budget=budget,
+        seen_urls=seen_urls,
+        source_errors_acc=source_errors_acc,
     )
 
-    verdict = res.verdict or "insufficient"
-    conflict_confirmed = bool(extra.get("conflict_confirmed", False))
-    rejected_pattern = str(extra.get("rejected_pattern") or "").strip()[:120]
-    rewrite_queries = list(extra.get("rewrite_queries") or [])[:3]
-    out_cids = list(res.citation_ids or [])
-    evidence_note = (res.summary or "").strip()[:240]
-    has_source_error = bool(res.source_errors) or res.status == "timed_out"
+    verdict = "insufficient"
+    conflict_confirmed = False
+    rejected_pattern = ""
+    rewrite_queries: list[str] = []
+    confirmed_sub = ""
+    remaining_sub = ""
+    out_cids: list[str] = list(cids)
+    evidence_note = ""
 
-    confirmed_sub = str(extra.get("confirmed_subclaim") or "").strip()
-    remaining_sub = str(extra.get("remaining_subclaim") or "").strip()
+    try:
+        prompt = HYPOTHESIS_VERIFY_PROMPT.format(
+            question=question,
+            hid=hypothesis.id,
+            claim=hypothesis.claim,
+            mapped_constraint=hypothesis.mapped_constraint or "无",
+            attempts=new_attempts,
+            max_attempts=hypothesis.max_attempts,
+            evidence_json=ev_json[:4500],
+        )
+        resp = await flash_llm.ainvoke([HumanMessage(content=prompt)])
+        token_sink(extract_token_usage(resp))
+        obj = _parse_json_dict(str(getattr(resp, "content", "") or "")) or {}
+        raw_v = str(obj.get("verdict") or obj.get("status") or "insufficient").strip().lower()
+        if raw_v in ("verified", "supported"):
+            verdict = "supported"
+        elif raw_v in ("discarded", "rejected"):
+            verdict = "rejected"
+        else:
+            verdict = "insufficient"
+        conflict_confirmed = bool(obj.get("conflict_confirmed", False))
+        rejected_pattern = str(obj.get("rejected_pattern") or "").strip()[:120]
+        confirmed_sub = str(obj.get("confirmed_subclaim") or "").strip()[:200]
+        remaining_sub = str(obj.get("remaining_subclaim") or "").strip()[:200]
+        evidence_note = str(obj.get("summary") or obj.get("evidence") or "").strip()[:240]
+        raw_cids = [str(x).strip() for x in (obj.get("citation_ids") or []) if str(x).strip()]
+        out_cids = list(dict.fromkeys(raw_cids or cids))
+        rewrite_queries = [str(q).strip() for q in (obj.get("rewrite_queries") or []) if str(q).strip()][:3]
+    except Exception as exc:
+        verdict = "insufficient"
+        evidence_note = f"快查裁决异常：{type(exc).__name__}"
+
+    has_source_error = bool(source_errors_acc)
     deferred_child: Optional[dict[str, Any]] = None
     updated_claim = hypothesis.claim
 
@@ -715,7 +757,6 @@ async def verify_hypothesis_item(
         citations.mark_verified(out_cids)
         rewrite_queries = []
     elif verdict == "insufficient" and confirmed_sub and remaining_sub and citations.has_valid_citations(out_cids):
-        # 部分证实落口：已证实原子事实直接锁袋为 verified，未证实剩余部分拆出暂放（deferred），后续遇线索可唤起
         status = "verified"
         updated_claim = confirmed_sub
         citations.mark_verified(out_cids)
@@ -742,7 +783,7 @@ async def verify_hypothesis_item(
     if status == "pending":
         if new_attempts >= hypothesis.max_attempts:
             status = "stale"
-            evidence_note = (evidence_note + f"（已核验 {new_attempts}/{hypothesis.max_attempts} 次未决，暂搁置 stale ≠ 证伪）").strip()
+            evidence_note = (evidence_note + f"（已快查 {new_attempts}/{hypothesis.max_attempts} 次未决，暂搁置 stale ≠ 证伪）").strip()
         else:
             retry_priority = has_source_error
             if not rewrite_queries and hint:
@@ -757,6 +798,7 @@ async def verify_hypothesis_item(
             "source": hypothesis.id,
         }
 
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
     updated = hypothesis.model_copy(
         update={
             "claim": updated_claim,
@@ -773,18 +815,18 @@ async def verify_hypothesis_item(
         span_id=f"sub_{task_id}",
         parent_id="lead",
         agent=agent_label,
-        title=f"猜测核验(verifier) {updated.id} [{updated.status}" + ("·部分落口" if deferred_child else "") + f" · {new_attempts}/{updated.max_attempts}]：{updated.claim[:30]}",
+        title=f"轻量快查 {updated.id} [{updated.status}" + ("·部分落口" if deferred_child else "") + f" · {new_attempts}/{updated.max_attempts}]：{updated.claim[:30]}",
         status="ok" if status == "verified" else ("warn" if status == "pending" else ("err" if status == "discarded" else "muted")),
-        elapsed_ms=res.elapsed_ms,
+        elapsed_ms=elapsed_ms,
         data={
             **updated.model_dump(),
             "query": hint,
-            "verifier_status": res.status,
+            "mode": "lightweight_fast_check",
             "partial_split": bool(deferred_child),
             "counts_as_subagent": False,
             "conflict_confirmed": conflict_confirmed if status == "discarded" else False,
             "rejected_entry": rejected_entry,
-            "source_errors": res.source_errors,
+            "source_errors": source_errors_acc,
         },
     )
-    return updated, res.source_errors, res.aliases, rejected_entry, deferred_child
+    return updated, source_errors_acc, als, rejected_entry, deferred_child
