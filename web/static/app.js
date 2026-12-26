@@ -52,7 +52,9 @@ function statusBadge(status) {
     supported: ["b-ok", "已证实"],
     rejected: ["b-err", "已否决"],
     insufficient: ["b-muted", "缺证据"],
-    premise_conflict: ["b-warn", "前提冲突"],
+    verified: ["b-ok", "已核实"],
+    discarded: ["b-err", "已作废"],
+    pending: ["b-muted", "待验"],
   };
   const [cls, label] = map[status] || ["b-muted", status || "—"];
   return `<span class="badge ${cls}">${esc(label)}</span>`;
@@ -62,6 +64,7 @@ function agentBadge(agent) {
   if (!agent) return "";
   if (agent.startsWith("explorer")) return `<span class="badge b-exp">EXP</span>`;
   if (agent.startsWith("verifier")) return `<span class="badge b-ver">VER</span>`;
+  if (agent.startsWith("hyp:")) return `<span class="badge b-ok">HYP</span>`;
   if (agent === "system") return `<span class="badge b-muted">SYS</span>`;
   return `<span class="badge b-muted">LEAD</span>`;
 }
@@ -130,8 +133,8 @@ function renderLeftRuns() {
           <div class="run-card-meta">
             <span>${fmtMs(r.elapsed_ms)}</span>
             <span>${fmtTok(r.tokens?.total_tokens)} tok</span>
-            <span>v${r.brief_version || 1}</span>
             <span>${r.subagent_runs || 0} sub</span>
+            ${r.hypothesis_checks ? `<span>${r.hypothesis_checks} hyp</span>` : ""}
             ${r.source_error_events ? `<span style="color:var(--warn)">⚠${r.source_error_events}</span>` : ""}
           </div>
         </div>
@@ -257,6 +260,15 @@ function renderRunHeader() {
       }).join("")}</div>`
     : "";
 
+  const hypHtml = (m.hypotheses || []).length
+    ? `<div class="checklist-strip">${m.hypotheses.map((h) => {
+        const cls = h.status === "verified" ? "ok" : h.status === "discarded" ? "no" : "";
+        const icon = h.status === "verified" ? "✓" : h.status === "discarded" ? "✗" : "·";
+        const cid = (h.citation_ids || []).length && h.status === "verified" ? ` [${esc(h.citation_ids[0])}]` : "";
+        return `<span class="chk-pill ${cls}" title="${esc(h.evidence || h.claim)}">${esc(h.id)} ${icon} ${esc((h.claim || "").slice(0, 22))}${cid}</span>`;
+      }).join("")}</div>`
+    : "";
+
   hdr.innerHTML = `
     <div class="rh-top">
       <p class="rh-q"><strong>${esc(m.question_id || "custom")}</strong> · ${esc(m.question)}</p>
@@ -267,12 +279,13 @@ function renderRunHeader() {
       ${em} ${chain} ${cit} ${gt}
     </div>
     ${checklistHtml}
+    ${hypHtml}
     <div class="rh-stats">
       <span>耗时 ${fmtMs(m.elapsed_ms)}</span>
       <span>Tokens ${fmtTok(m.tokens?.total_tokens)}</span>
-      <span>简报 v${m.brief_version || 1}${m.committed_revisions ? ` (写回${m.committed_revisions}次)` : ""}</span>
       <span>Lead ${m.lead_steps || 0} 轮</span>
       <span>子代理 ${m.subagent_runs || 0} 次</span>
+      <span>猜测核验 ${m.hypothesis_checks || 0} 次（不计子代理上限）</span>
       <span>搜索报错 ${m.source_error_events || 0}</span>
       ${m.resumed_from_step ? `<span>续跑自 ${esc(m.resumed_from_step)}</span>` : ""}
     </div>
@@ -339,9 +352,8 @@ function buildTimelineNodes(events) {
     const isKey = [
       "node_end",
       "lead_turn",
-      "brief_draft_proposed",
-      "brief_committed",
-      "brief_discarded",
+      "hypothesis_verified",
+      "hypothesis_added",
       "middleware_block",
       "middleware_summarize",
       "middleware_repair",
@@ -352,23 +364,23 @@ function buildTimelineNodes(events) {
     if (isKey) {
       let subline = "";
       if (t === "node_end" && ev.span_id === "brief_plan") {
-        subline = `硬约束 ${(d.hard_constraints || []).length} 条 · 初始假设 ${(d.plan_steps || []).length} 步`;
+        subline = `硬约束 ${(d.hard_constraints || []).length} 条 · 待验猜测 ${(d.hypotheses || []).length} 条（默认 pending）`;
       } else if (t === "lead_turn") {
         const calls = (d.tool_calls || []).map((c) => {
           const a = c.args || {};
-          if (c.name === "task") return `${a.agent_type || "sub"}${a.draft_id ? `[${a.draft_id}]` : ""}: ${(a.instruction || "").slice(0, 26)}`;
-          if (c.name === "propose_brief_draft") return `质疑: ${(a.new_hypothesis || "").slice(0, 28)}`;
-          if (c.name === "commit_brief_draft") return `写回副本 ${a.draft_id}`;
+          if (c.name === "task") return `${a.agent_type || "sub"}: ${(a.instruction || "").slice(0, 26)}`;
+          if (c.name === "verify_hypothesis") return `核验猜测 ${a.hypothesis_id}`;
+          if (c.name === "add_hypothesis") return `新增猜测: ${(a.claim || "").slice(0, 24)}`;
           if (c.name === "submit_answer") return `交卷: ${a.final_answer || ""}`;
           return c.name;
         });
         subline = calls.join(" ｜ ") || (d.content || "").slice(0, 70);
       } else if (t === "node_end" && ev.span_id === "finalize") {
         subline = (d.rationale || "").slice(0, 80);
-      } else if (t === "brief_draft_proposed") {
-        subline = `质疑「${(d.target_assumption || "").slice(0, 28)}」→「${(d.new_hypothesis || "").slice(0, 32)}」`;
-      } else if (t === "brief_committed") {
-        subline = `已写回主简报 v${d.brief_version}（引用 ${(d.draft?.evidence_cids || []).join(",")}）`;
+      } else if (t === "hypothesis_verified") {
+        subline = `${d.evidence || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""} · 不占子代理配额`;
+      } else if (t === "hypothesis_added") {
+        subline = `映射约束：${d.mapped_constraint || "—"}`;
       } else if (t === "middleware_block") {
         subline = (d.issues ? d.issues.join("；") : d.reason || "").slice(0, 80);
       }

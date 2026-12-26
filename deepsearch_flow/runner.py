@@ -88,6 +88,7 @@ async def execute_run(
     budget = BudgetGuard(cfg.guardrails, start_perf=t0)
     resume_node = "brief_plan"
     initial_state: dict[str, Any] = {"question": question}
+    initial_hyp_checks = 0
 
     if parent_run_id and resume_checkpoint_step:
         parent_ws = RunWorkspace(cfg.runs_dir, parent_run_id)
@@ -100,6 +101,7 @@ async def execute_run(
         budget_cp = cp.get("budget") or {}
         budget.lead_steps = int(budget_cp.get("lead_steps") or 0)
         budget.tool_calls = int(budget_cp.get("tool_calls") or 0)
+        initial_hyp_checks = int(cp.get("hypothesis_checks") or 0)
         resume_node = str(cp.get("next_node") or "lead_agent")
         initial_state = dict(restore_state_from_checkpoint(cp))
         emitter.emit(
@@ -132,6 +134,7 @@ async def execute_run(
             tokens=tokens,
             cancel_event=cancel_event,
             resume_from_node=resume_node,
+            initial_hypothesis_checks=initial_hyp_checks,
         )
         final_state = await graph.ainvoke(initial_state)
 
@@ -139,9 +142,9 @@ async def execute_run(
         summary.rationale = str(final_state.get("rationale") or "").strip()
         summary.citation_ids = list(final_state.get("citation_ids") or [])
         summary.constraint_checklist = list(final_state.get("constraint_checklist") or [])
+        summary.hypotheses = list(final_state.get("hypotheses") or [])
+        summary.hypothesis_checks = int(metrics.get("hypothesis_checks") or 0)
         summary.chain_complete = bool(final_state.get("chain_complete", False))
-        summary.brief_version = int((final_state.get("brief") or {}).get("version") or 1)
-        summary.committed_revisions = int(metrics.get("committed_revisions") or 0)
         summary.status = "budget_exhausted" if final_state.get("budget_reason") else "completed"
         summary.lead_steps = budget.lead_steps
         summary.total_tool_calls = budget.tool_calls

@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.4.0 (2026-12-26) — 取消质疑机制，改用轻量猜测核验（不计子代理上限）
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **移除**：`BriefDraft`、`propose/commit/discard_brief_draft` 与 `premise_conflict`（回归 3 态：`supported / rejected / insufficient`）。
+- **新增**（`schemas.py`、`subagents.py`、`graph.py`、`app.js`）：方案 B 硬约束/猜测分离——`hard_constraints` 只读忠实原题，`hypotheses` 默认 `pending`；提供轻量 `verify_hypothesis` / `add_hypothesis` 工具，**不占 `SubagentLimit` 并发配额、不计入 `subagent_runs`**，Trace UI 独立以 `HYP` 节点与状态条展示。
+
+---
+
 ## v0.3.1 (2026-12-26) — 保留“解耦未证实前提”（双向独立枚举再对撞）
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。

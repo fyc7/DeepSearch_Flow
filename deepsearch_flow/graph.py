@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""DeepSearch_Flow 核心 LangGraph 主图（v0.2.0）：
-- 事务式临时简报副本（Copy-on-Write）：
-  * 仅在多次尝试或出现冲突后允许 propose_brief_draft 创建临时副本（支持同时质疑多个假设点）
-  * 派子代理带 draft_id 验证，拿到实证引用后才允许 commit_brief_draft 写回主简报（version+1），否则 discard_brief_draft 丢弃
-- 代码级「证据链完备性门禁」：
-  * submit_answer 必须提交逐条硬约束核对表（constraint_checklist），全部 verified 且引用 ID 真实存在才放行
-  * 预算有余时缺链直接拒收退回 Lead；预算耗尽收口时严禁硬凑，诚实标记 chain_complete=False 及断链缺口
+"""DeepSearch_Flow 核心 LangGraph 主图（v0.4.0）：
+- 硬约束（hard_constraints）与待验猜测（hypotheses）彻底分离（方案 B）：
+  * hard_constraints 只忠实摘自原题字面表述，始终只读，严禁篡改或窄化
+  * hypotheses 允许模型先给少量猜测加速破局，但默认全部标为 pending；核验前严禁作为下游前提
+- 去掉“质疑/临时简报副本”机制，改为轻量 `verify_hypothesis` 核验工具：
+  * 核验调用**不计入 subagent_runs，也不占 SubagentLimit 并发配额**，可与 task() 并行执行
+  * 核验结果：verified（升格事实，附 [C#]）/ discarded（作废换方向）/ pending（缺证或源报错）
+- 保留：解耦未证实前提（双向独立枚举再对撞）与代码级「证据链完备性门禁」
 """
 from __future__ import annotations
 
@@ -35,9 +36,9 @@ from .middlewares import (
     maybe_summarize_messages,
     repair_dangling_tool_calls,
 )
-from .schemas import BriefDraft, ConstraintCheck, ResearchBrief, SubagentResult, TokenTotals
+from .schemas import ConstraintCheck, HypothesisItem, ResearchBrief, SubagentResult, TokenTotals
 from .skills import SkillRegistry
-from .subagents import run_subagent
+from .subagents import run_subagent, verify_hypothesis_item
 from .tools.citations import CitationRegistry
 from .workspace import RunWorkspace
 
@@ -45,7 +46,7 @@ from .workspace import RunWorkspace
 class FlowState(TypedDict, total=False):
     question: str
     brief: dict[str, Any]
-    brief_drafts: list[dict[str, Any]]
+    hypotheses: list[dict[str, Any]]
     messages: list[BaseMessage]
     summary_text: str
     known_aliases: dict[str, list[str]]
@@ -60,7 +61,10 @@ class FlowState(TypedDict, total=False):
     lead_round: int
 
 
-BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前写一份极简“初始研究简报”（其中的每条拆解均视为**可被下游实证推翻的初始假设**，避免过早把宽泛描述窄化成单一特例）。
+BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把原题拆成两部分，**严禁把自己的猜测混进硬约束里**：
+
+1. `hard_constraints`：**只读铁律**，必须忠实保留原题字面表述，绝不私自窄化或替换成某个特例名词。
+2. `hypotheses`：可以凭经验提出 2～5 条**待验猜测**（用来加速破局，系统会默认全部标为 `pending`，核验通过前绝不当事实用）。
 
 问题：{question}
 
@@ -68,37 +72,38 @@ BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前写�
 {{
   "core_question": "一句话重述最终要找什么",
   "answer_format": "短客观答案格式要求",
-  "hard_constraints": ["硬约束1（忠实保留原题表述，不私自窄化）", "硬约束2"],
-  "initial_clues": ["已知突破口线索1", "线索2"],
-  "plan_steps": ["初始假设步骤1", "初始假设步骤2", "初始假设步骤3"],
+  "hard_constraints": ["忠实于原题的硬约束1", "硬约束2"],
+  "hypotheses": [
+    {{"id": "H1", "claim": "待验猜测陈述", "mapped_constraint": "对应哪条硬约束", "suggested_query": "建议核验查询词"}}
+  ],
+  "plan_steps": ["推进步骤1", "推进步骤2"],
   "done_criteria": ["全部硬约束均有原文引用实证闭合"]
 }}"""
 
 LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 你的目标是用可核验的完整证据链找到**唯一短客观答案**。
 
-你的 5 条核心工作原则：
-1. **一切中间输出均可被质疑**：研究简报只是初始假设，不是圣旨。
-2. **解耦未证实前提（双向独立枚举，再交叉对撞）**：派发子代理查某一端实体时，**只传该端已证实的硬约束**，不要把另一端尚未闭环的猜测词绑死在指令里；若已拿到多个候选列表，下一轮优先深挖最有特征的候选或按属性收窄，不要反复重查旧方向。
+核心工作原则：
+1. **始终忠实于 `hard_constraints`（只读铁律）**：`hypotheses` 里的内容只是**待验猜测**。在某条 `H#` 变成 `verified` 之前，**严禁把它当成已知前提塞进下游搜索条件**；如果被标 `discarded`，立刻放弃该方向。
+2. **优先用轻量 `verify_hypothesis` 核验猜测（不占 subagent 并发名额！）**：
+   - `verify_hypothesis(hypothesis_id, query="")` 可以并发调用，且**不计入子代理数量上限**；
+   - 也可以在运行中调用 `add_hypothesis` 登记新猜测再核验。
 3. **两类专职子代理（调用 `task`，单轮最多并发 {max_conc} 个）**：
-   - `explorer`：宽搜、枚举候选、收集跨语种/跨地区实证别名。
-   - `verifier`：当已有候选满足**多项强约束**时，**优先派 `verifier` 做反向核验**（假设它就是答案，逐条对照原题全部硬约束；若某条冲突，判断是候选错还是上游简报假设错）。
+   - `explorer`：宽搜、枚举候选、收集跨语种/跨地区实证别名（解耦未证实前提，只传本端已证实的硬约束，最后再交叉对撞）。
+   - `verifier`：当已有候选满足**多项强约束**时，优先派 `verifier` 逐条对照原题硬约束做独立反向核验。
    - `context_mode`：默认 `"isolated"`；前序背景较复杂时用 `"snapshot"`。
-4. **事务式临时简报副本（Copy-on-Write，不轻易改主简报）**：
-   - 只有在**多次尝试后（≥2 次子代理执行）或出现明确冲突（`premise_conflict` / 连续失败）**时，才调用 `propose_brief_draft` 创建一个临时副本（可对多个可疑前提分别建多个副本）。
-   - 派子代理带 `draft_id` 按临时副本查证；拿到真实引用 `[C#]` 实证后调用 `commit_brief_draft` 写回主简报（逐步推进），未证出则调用 `discard_brief_draft` 丢弃。
-5. **证据链完备性门禁（硬约束）**：
+4. **证据链完备性门禁（硬约束）**：
    - 注意 `source_errors`：若是搜索源报错导致 0 条，换词重试，不当作“不存在”。
    - 调用 `submit_answer` 时**必须提供 `constraint_checklist`**，逐条标明每个硬约束的 `status="verified"` 及真实存在的 `citation_id`。
    - 任何约束未拿到直接原文实证（或引用 ID 无效）都会被代码硬拦截退回，严禁把不匹配的实体硬凑在一起！
 
 {skill_index}
 
-=== 主研究简报（v{brief_version}）===
-{brief_json}
+=== 只读硬约束（hard_constraints）===
+{constraints_json}
 
-=== 临时简报副本（brief_drafts）===
-{drafts_json}
+=== 待验猜测表（hypotheses：仅 verified 可作事实前提）===
+{hypotheses_json}
 
 === 阶段摘要（summary_text）===
 {summary_text}
@@ -114,6 +119,7 @@ FINALIZE_PROMPT = """当前搜索已收口（可能因预算熔断）。请严�
 问题：{question}
 答案格式：{answer_format}
 原题硬约束清单：{constraints_json}
+猜测核验状态：{hypotheses_json}
 阶段摘要：{summary_text}
 子代理结果汇总：{subagent_summary}
 可用引用清单：
@@ -192,51 +198,26 @@ def validate_evidence_chain(
     return (len(issues) == 0), issues, normalized
 
 
-def can_propose_brief_draft(subagent_results: list[dict[str, Any]]) -> tuple[bool, str]:
-    """临时简报副本触发门槛：必须是多次尝试（≥2次）或已出现冲突/失败，禁止无依据随时改简报。"""
-    if len(subagent_results) >= 2:
-        return True, f"attempts={len(subagent_results)}"
-    for r in subagent_results:
-        if r.get("verdict") in ("premise_conflict", "rejected") or r.get("status") in ("timed_out", "no_evidence", "error"):
-            return True, f"conflict={r.get('verdict') or r.get('status')}"
-    return False, "当前尚未经历多次尝试（<2 次子代理执行）且无冲突反馈，暂不允许创建临时简报副本。"
-
-
 @tool("task")
 def task_schema_tool(
     agent_type: Literal["explorer", "verifier"],
     instruction: str,
     context_mode: Literal["isolated", "snapshot"] = "isolated",
     focus_entity: str = "",
-    draft_id: str = "",
 ) -> str:
-    """派生隔离上下文的子代理执行宽搜（explorer）或反向核验（verifier）。若正在验证临时简报副本，请传入 draft_id。"""
+    """派生隔离上下文的子代理执行宽搜（explorer）或独立核验（verifier）。受单轮并发上限控制。"""
     return ""
 
 
-@tool("propose_brief_draft")
-def propose_brief_draft_schema_tool(
-    target_assumption: str,
-    new_hypothesis: str,
-    reason: str,
-) -> str:
-    """在多次尝试或出现前提冲突后，创建一个临时简报副本（不修改主简报），供后续派子代理验证。"""
+@tool("verify_hypothesis")
+def verify_hypothesis_schema_tool(hypothesis_id: str, query: str = "") -> str:
+    """轻量核验某条待验猜测（H1/H2...），不计入 subagent 并发数量限制。可传自定义 query 覆盖建议查询。"""
     return ""
 
 
-@tool("commit_brief_draft")
-def commit_brief_draft_schema_tool(
-    draft_id: str,
-    citation_ids: list[str],
-    resolution_summary: str,
-) -> str:
-    """当临时简报副本已拿到有效引用实证时，将其修订写回主简报（主简报版本+1），推进后续研究。"""
-    return ""
-
-
-@tool("discard_brief_draft")
-def discard_brief_draft_schema_tool(draft_id: str, reason: str) -> str:
-    """丢弃未获实证或被证伪的临时简报副本（主简报保持不受影响）。"""
+@tool("add_hypothesis")
+def add_hypothesis_schema_tool(claim: str, mapped_constraint: str = "", suggested_query: str = "") -> str:
+    """登记一条新的待验猜测（默认 pending），供后续 verify_hypothesis 核验。"""
     return ""
 
 
@@ -265,13 +246,14 @@ def serialize_checkpoint_state(
     tokens: TokenTotals,
     dangling_repairs: int,
     source_error_events: int,
+    hypothesis_checks: int,
     next_node: str,
 ) -> dict[str, Any]:
     return {
         "next_node": next_node,
         "question": state.get("question", ""),
         "brief": state.get("brief") or {},
-        "brief_drafts": state.get("brief_drafts") or [],
+        "hypotheses": state.get("hypotheses") or [],
         "messages": messages_to_dict(state.get("messages") or []),
         "summary_text": state.get("summary_text", ""),
         "known_aliases": state.get("known_aliases") or {},
@@ -289,6 +271,7 @@ def serialize_checkpoint_state(
         "tokens": tokens.model_dump(),
         "dangling_repairs": dangling_repairs,
         "source_error_events": source_error_events,
+        "hypothesis_checks": hypothesis_checks,
     }
 
 
@@ -307,19 +290,19 @@ def build_flow_runtime(
     tokens: TokenTotals,
     cancel_event: Optional[asyncio.Event] = None,
     resume_from_node: str = "brief_plan",
+    initial_hypothesis_checks: int = 0,
 ):
     """组装 LangGraph 主图，并返回 (compiled_graph, metrics_dict)。"""
     metrics: dict[str, int] = {
         "dangling_repairs": 0,
         "source_error_events": 0,
         "subagent_runs": 0,
-        "committed_revisions": 0,
+        "hypothesis_checks": initial_hypothesis_checks,
     }
     lead_tools_schema = [
         task_schema_tool,
-        propose_brief_draft_schema_tool,
-        commit_brief_draft_schema_tool,
-        discard_brief_draft_schema_tool,
+        verify_hypothesis_schema_tool,
+        add_hypothesis_schema_tool,
         load_skill_schema_tool,
         submit_answer_schema_tool,
     ]
@@ -336,6 +319,7 @@ def build_flow_runtime(
             tokens=tokens,
             dangling_repairs=metrics["dangling_repairs"],
             source_error_events=metrics["source_error_events"],
+            hypothesis_checks=metrics["hypothesis_checks"],
             next_node=next_node,
         )
         workspace.save_checkpoint(step_name, payload)
@@ -356,25 +340,41 @@ def build_flow_runtime(
         _check_cancel()
         t0 = time.perf_counter()
         question = state["question"]
-        emitter.emit("node_start", span_id="brief_plan", agent="lead", title="生成初始研究简报（v1 可质疑假设）", status="running")
+        emitter.emit("node_start", span_id="brief_plan", agent="lead", title="拆解只读硬约束与待验猜测清单", status="running")
         resp = await lead_llm.ainvoke([HumanMessage(content=BRIEF_PROMPT.format(question=question))])
         _add_tokens(extract_token_usage(resp))
         raw = str(getattr(resp, "content", "") or "")
         parsed = _parse_json_dict(raw) or {}
+
+        hyps: list[HypothesisItem] = []
+        for idx, item in enumerate(parsed.get("hypotheses") or [], start=1):
+            if not isinstance(item, dict):
+                continue
+            claim = str(item.get("claim") or "").strip()
+            if not claim:
+                continue
+            hyps.append(
+                HypothesisItem(
+                    id=f"H{idx}",
+                    claim=claim,
+                    mapped_constraint=str(item.get("mapped_constraint") or "").strip(),
+                    suggested_query=str(item.get("suggested_query") or "").strip(),
+                    status="pending",
+                )
+            )
+
         brief = ResearchBrief(
-            version=1,
             core_question=str(parsed.get("core_question") or question),
             answer_format=str(parsed.get("answer_format") or "短客观答案"),
-            hard_constraints=[str(x) for x in (parsed.get("hard_constraints") or [])],
-            initial_clues=[str(x) for x in (parsed.get("initial_clues") or [])],
-            plan_steps=[str(x) for x in (parsed.get("plan_steps") or [])],
-            done_criteria=[str(x) for x in (parsed.get("done_criteria") or [])],
-            revision_history=[],
+            hard_constraints=[str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()],
+            hypotheses=hyps,
+            plan_steps=[str(x).strip() for x in (parsed.get("plan_steps") or []) if str(x).strip()],
+            done_criteria=[str(x).strip() for x in (parsed.get("done_criteria") or []) if str(x).strip()],
         )
-        msgs: list[BaseMessage] = [HumanMessage(content=f"请研究并给出以下问题的唯一短客观答案（所有硬约束须有实证闭环）：\n{question}")]
+        msgs: list[BaseMessage] = [HumanMessage(content=f"请研究并给出以下问题的唯一短客观答案（始终忠实硬约束，猜测须先核验）：\n{question}")]
         out: dict[str, Any] = {
             "brief": brief.model_dump(),
-            "brief_drafts": [],
+            "hypotheses": [h.model_dump() for h in hyps],
             "messages": msgs,
             "summary_text": "",
             "known_aliases": {},
@@ -388,7 +388,7 @@ def build_flow_runtime(
             "node_end",
             span_id="brief_plan",
             agent="lead",
-            title="初始研究简报完成 (v1)",
+            title=f"简报完成 · {len(brief.hard_constraints)} 条铁律 / {len(hyps)} 条待验猜测",
             status="ok",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             data=brief.model_dump(),
@@ -434,15 +434,14 @@ def build_flow_runtime(
         metrics["dangling_repairs"] += repaired
 
         brief_dict = state.get("brief") or {}
-        brief_ver = int(brief_dict.get("version") or 1)
+        hyps_list = state.get("hypotheses") or []
         cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
         sys_msg = SystemMessage(
             content=LEAD_SYSTEM.format(
                 max_conc=cfg.guardrails.max_subagent_concurrency,
                 skill_index=skills.render_index_prompt(),
-                brief_version=brief_ver,
-                brief_json=json.dumps(brief_dict, ensure_ascii=False, indent=2),
-                drafts_json=json.dumps(state.get("brief_drafts") or [], ensure_ascii=False, indent=2),
+                constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2),
+                hypotheses_json=json.dumps(hyps_list, ensure_ascii=False, indent=2),
                 summary_text=summary_text or "（暂无）",
                 aliases_json=json.dumps(state.get("known_aliases") or {}, ensure_ascii=False),
                 citation_index="\n".join(cit_lines) or "（暂无引用）",
@@ -464,7 +463,6 @@ def build_flow_runtime(
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             data={
                 "round": round_no,
-                "brief_version": brief_ver,
                 "content": str(getattr(resp, "content", "") or "")[:1000],
                 "tool_calls": [{"name": tc.get("name"), "args": tc.get("args")} for tc in tcs],
                 "budget": budget.snapshot(),
@@ -489,6 +487,7 @@ def build_flow_runtime(
 
         round_no = int(state.get("lead_round", 1))
         span_id = f"lead_r{round_no}"
+        # 只有 task() 受 SubagentLimit 并发数量限制；verify_hypothesis 不算 subagent 数量！
         limited = enforce_subagent_limit(
             tcs,
             max_concurrency=cfg.guardrails.max_subagent_concurrency,
@@ -508,15 +507,43 @@ def build_flow_runtime(
         known_aliases = {k: list(v) for k, v in (state.get("known_aliases") or {}).items()}
         sub_results = list(state.get("subagent_results") or [])
         brief_dict = dict(state.get("brief") or {})
-        brief_drafts = [dict(d) for d in (state.get("brief_drafts") or [])]
+        hypotheses = [dict(h) for h in (state.get("hypotheses") or [])]
 
-        # 处理非 task 工具（事务式简报副本 / 技能 / 证据链门禁交卷）
+        verify_calls: list[dict[str, Any]] = []
         for tc in limited.other_calls:
             name = str(tc.get("name") or "")
             tc_id = str(tc.get("id") or f"tc_{name}")
             args = tc.get("args") or {}
 
-            if name == "load_skill":
+            if name == "verify_hypothesis":
+                verify_calls.append(tc)
+
+            elif name == "add_hypothesis":
+                claim = str(args.get("claim") or "").strip()
+                if not claim:
+                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"added": False, "reason": "claim 不能为空"}, ensure_ascii=False)))
+                else:
+                    hid = f"H{len(hypotheses) + 1}"
+                    item = HypothesisItem(
+                        id=hid,
+                        claim=claim,
+                        mapped_constraint=str(args.get("mapped_constraint") or "").strip(),
+                        suggested_query=str(args.get("suggested_query") or "").strip(),
+                        status="pending",
+                    )
+                    hypotheses.append(item.model_dump())
+                    emitter.emit(
+                        "hypothesis_added",
+                        span_id=f"{span_id}_{hid}",
+                        parent_id=span_id,
+                        agent="lead",
+                        title=f"新增待验猜测 {hid}: {claim[:40]}",
+                        status="muted",
+                        data=item.model_dump(),
+                    )
+                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"added": True, "hypothesis_id": hid, "status": "pending"}, ensure_ascii=False)))
+
+            elif name == "load_skill":
                 skill_name = str(args.get("name") or "")
                 content = skills.load_skill(skill_name)
                 emitter.emit(
@@ -529,149 +556,6 @@ def build_flow_runtime(
                     data={"skill": skill_name, "loaded": bool(content)},
                 )
                 new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=content or f"未找到技能: {skill_name}"))
-
-            elif name == "propose_brief_draft":
-                allowed, gate_reason = can_propose_brief_draft(sub_results)
-                if not allowed:
-                    emitter.emit(
-                        "middleware_block",
-                        parent_id=span_id,
-                        agent="lead",
-                        title="临时简报副本被门禁拦截（尚未充分尝试或无冲突）",
-                        status="warn",
-                        data={"reason": gate_reason},
-                    )
-                    new_tool_msgs.append(
-                        ToolMessage(
-                            tool_call_id=tc_id,
-                            name=name,
-                            content=json.dumps({"accepted": False, "reason": gate_reason}, ensure_ascii=False),
-                        )
-                    )
-                else:
-                    draft_id = f"D{len(brief_drafts) + 1}"
-                    draft_obj = BriefDraft(
-                        draft_id=draft_id,
-                        target_assumption=str(args.get("target_assumption") or "").strip(),
-                        new_hypothesis=str(args.get("new_hypothesis") or "").strip(),
-                        reason=str(args.get("reason") or "").strip(),
-                        status="testing",
-                    )
-                    brief_drafts.append(draft_obj.model_dump())
-                    emitter.emit(
-                        "brief_draft_proposed",
-                        span_id=f"{span_id}_{draft_id}",
-                        parent_id=span_id,
-                        agent="lead",
-                        title=f"创建临时简报副本 {draft_id}: {draft_obj.new_hypothesis[:36]}",
-                        status="warn",
-                        data=draft_obj.model_dump(),
-                    )
-                    new_tool_msgs.append(
-                        ToolMessage(
-                            tool_call_id=tc_id,
-                            name=name,
-                            content=json.dumps(
-                                {
-                                    "accepted": True,
-                                    "draft_id": draft_id,
-                                    "note": f"主简报(v{brief_dict.get('version', 1)})保持未变。请调用 task(..., draft_id='{draft_id}') 实证验证后决定写回或丢弃。",
-                                },
-                                ensure_ascii=False,
-                            ),
-                        )
-                    )
-
-            elif name == "commit_brief_draft":
-                did = str(args.get("draft_id") or "").strip()
-                ev_cids = [str(x).strip() for x in (args.get("citation_ids") or []) if str(x).strip()]
-                res_sum = str(args.get("resolution_summary") or "").strip()
-                target = next((d for d in brief_drafts if d.get("draft_id") == did and d.get("status") == "testing"), None)
-                if target is None:
-                    new_tool_msgs.append(
-                        ToolMessage(
-                            tool_call_id=tc_id,
-                            name=name,
-                            content=json.dumps({"committed": False, "reason": f"未找到处于 testing 状态的副本 {did}"}, ensure_ascii=False),
-                        )
-                    )
-                elif not citations.has_valid_citations(ev_cids):
-                    emitter.emit(
-                        "middleware_block",
-                        parent_id=span_id,
-                        agent="lead",
-                        title=f"拒绝写回副本 {did}：缺少有效引用实证",
-                        status="warn",
-                        data={"draft_id": did, "citation_ids": ev_cids},
-                    )
-                    new_tool_msgs.append(
-                        ToolMessage(
-                            tool_call_id=tc_id,
-                            name=name,
-                            content=json.dumps(
-                                {"committed": False, "reason": "写回主简报必须附带至少 1 个已登记的有效引用 ID（[C#]）。"},
-                                ensure_ascii=False,
-                            ),
-                        )
-                    )
-                else:
-                    target["status"] = "committed"
-                    target["evidence_cids"] = ev_cids
-                    target["resolution"] = res_sum
-                    old_ver = int(brief_dict.get("version") or 1)
-                    brief_dict["version"] = old_ver + 1
-                    hist = list(brief_dict.get("revision_history") or [])
-                    hist.append(
-                        {
-                            "version": brief_dict["version"],
-                            "draft_id": did,
-                            "replaced": target.get("target_assumption"),
-                            "adopted": target.get("new_hypothesis"),
-                            "resolution": res_sum,
-                            "citation_ids": ev_cids,
-                        }
-                    )
-                    brief_dict["revision_history"] = hist
-                    steps = list(brief_dict.get("plan_steps") or [])
-                    steps.append(f"[v{brief_dict['version']} 实证修订({did})] {target.get('new_hypothesis')}")
-                    brief_dict["plan_steps"] = steps
-                    metrics["committed_revisions"] += 1
-                    emitter.emit(
-                        "brief_committed",
-                        span_id=f"{span_id}_commit_{did}",
-                        parent_id=span_id,
-                        agent="lead",
-                        title=f"临时副本 {did} 验证通过 → 写回主简报 v{brief_dict['version']}",
-                        status="ok",
-                        data={"draft": target, "brief_version": brief_dict["version"]},
-                    )
-                    new_tool_msgs.append(
-                        ToolMessage(
-                            tool_call_id=tc_id,
-                            name=name,
-                            content=json.dumps({"committed": True, "brief_version": brief_dict["version"]}, ensure_ascii=False),
-                        )
-                    )
-
-            elif name == "discard_brief_draft":
-                did = str(args.get("draft_id") or "").strip()
-                reason = str(args.get("reason") or "").strip()
-                target = next((d for d in brief_drafts if d.get("draft_id") == did and d.get("status") == "testing"), None)
-                if target is not None:
-                    target["status"] = "discarded"
-                    target["resolution"] = reason
-                    emitter.emit(
-                        "brief_discarded",
-                        span_id=f"{span_id}_discard_{did}",
-                        parent_id=span_id,
-                        agent="lead",
-                        title=f"丢弃临时副本 {did}（主简报未变）",
-                        status="muted",
-                        data={"draft_id": did, "reason": reason},
-                    )
-                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"discarded": True, "draft_id": did}, ensure_ascii=False)))
-                else:
-                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"discarded": False, "reason": f"未找到副本 {did}"}, ensure_ascii=False)))
 
             elif name == "submit_answer":
                 cand_answer = str(args.get("final_answer") or "").strip()
@@ -703,7 +587,7 @@ def build_flow_runtime(
                             content=json.dumps(
                                 {
                                     "accepted": False,
-                                    "reason": "证据链尚不完整，代码门禁拒绝提前交卷！请针对下列缺口派 verifier 反向核验，或创建临时简报副本质疑上游前提。",
+                                    "reason": "证据链尚不完整，代码门禁拒绝提前交卷！请针对下列缺口核验相关猜测或派 verifier 独立核验。",
                                     "issues": issues,
                                 },
                                 ensure_ascii=False,
@@ -743,76 +627,131 @@ def build_flow_runtime(
                 )
             )
 
-        brief_obj = ResearchBrief.model_validate(brief_dict or {})
-        draft_map = {d["draft_id"]: BriefDraft.model_validate(d) for d in brief_drafts if d.get("draft_id")}
+        # 并发执行：轻量猜测核验（不计入 subagent_runs、不受 SubagentLimit 并发限制）+ 保留的 task() 子代理
+        hyp_by_id = {h["id"]: HypothesisItem.model_validate(h) for h in hypotheses if h.get("id")}
+        brief_obj = ResearchBrief.model_validate({**brief_dict, "hypotheses": hypotheses})
 
-        if limited.kept_task_calls:
-            async def _spawn(idx: int, tc: dict[str, Any]) -> tuple[str, SubagentResult]:
-                tc_id = str(tc.get("id") or f"task_{round_no}_{idx}")
-                args = tc.get("args") or {}
-                atype = args.get("agent_type")
-                if atype not in ("explorer", "verifier"):
-                    atype = "explorer"
-                cmode = args.get("context_mode")
-                if cmode not in ("isolated", "snapshot"):
-                    cmode = "isolated"
-                did = str(args.get("draft_id") or "").strip()
-                draft_obj = draft_map.get(did) if did else None
-                budget.consume_tools(1)
-                res = await run_subagent(
-                    task_id=f"r{round_no}_s{idx}_{atype[:3]}",
-                    agent_type=atype,
-                    instruction=str(args.get("instruction") or ""),
-                    context_mode=cmode,
-                    focus_entity=str(args.get("focus_entity") or ""),
-                    question=state["question"],
-                    brief=brief_obj,
-                    snapshot_summary=state.get("summary_text") or "",
-                    known_aliases=known_aliases,
-                    cfg=cfg,
-                    flash_llm=flash_llm,
-                    searcher=searcher,
-                    fetcher=fetcher,
-                    skills=skills,
-                    citations=citations,
-                    workspace=workspace,
-                    emitter=emitter,
-                    budget=budget,
-                    token_sink=_add_tokens,
-                    draft=draft_obj,
-                    cancel_event=cancel_event,
-                )
-                return tc_id, res
-
-            spawned = await asyncio.gather(
-                *(_spawn(i, tc) for i, tc in enumerate(limited.kept_task_calls, start=1)),
-                return_exceptions=True,
+        async def _run_verify(tc: dict[str, Any]):
+            tc_id = str(tc.get("id") or "verify_hyp")
+            args = tc.get("args") or {}
+            hid = str(args.get("hypothesis_id") or "").strip().upper()
+            q_hint = str(args.get("query") or "").strip()
+            item = hyp_by_id.get(hid)
+            if item is None:
+                return ("hyp_missing", tc_id, hid)
+            updated, errs, als = await verify_hypothesis_item(
+                hypothesis=item,
+                query=q_hint,
+                question=state["question"],
+                cfg=cfg,
+                flash_llm=flash_llm,
+                searcher=searcher,
+                fetcher=fetcher,
+                citations=citations,
+                workspace=workspace,
+                emitter=emitter,
+                budget=budget,
+                token_sink=_add_tokens,
             )
-            for item in spawned:
+            return ("hyp", tc_id, updated, errs, als)
+
+        async def _spawn_task(idx: int, tc: dict[str, Any]):
+            tc_id = str(tc.get("id") or f"task_{round_no}_{idx}")
+            args = tc.get("args") or {}
+            atype = args.get("agent_type")
+            if atype not in ("explorer", "verifier"):
+                atype = "explorer"
+            cmode = args.get("context_mode")
+            if cmode not in ("isolated", "snapshot"):
+                cmode = "isolated"
+            budget.consume_tools(1)
+            res = await run_subagent(
+                task_id=f"r{round_no}_s{idx}_{atype[:3]}",
+                agent_type=atype,
+                instruction=str(args.get("instruction") or ""),
+                context_mode=cmode,
+                focus_entity=str(args.get("focus_entity") or ""),
+                question=state["question"],
+                brief=brief_obj,
+                snapshot_summary=state.get("summary_text") or "",
+                known_aliases=known_aliases,
+                cfg=cfg,
+                flash_llm=flash_llm,
+                searcher=searcher,
+                fetcher=fetcher,
+                skills=skills,
+                citations=citations,
+                workspace=workspace,
+                emitter=emitter,
+                budget=budget,
+                token_sink=_add_tokens,
+                cancel_event=cancel_event,
+            )
+            return ("task", tc_id, res)
+
+        coros = [_run_verify(tc) for tc in verify_calls] + [
+            _spawn_task(i, tc) for i, tc in enumerate(limited.kept_task_calls, start=1)
+        ]
+        if coros:
+            outcomes = await asyncio.gather(*coros, return_exceptions=True)
+            for item in outcomes:
                 if isinstance(item, Exception):
                     continue
-                tc_id, res = item
-                metrics["subagent_runs"] += 1
-                if res.source_errors:
-                    metrics["source_error_events"] += len(res.source_errors)
-                for k, vals in res.aliases.items():
-                    dst = known_aliases.setdefault(k, [])
-                    for v in vals:
-                        if v not in dst:
-                            dst.append(v)
-                sub_results.append(res.model_dump())
-                new_tool_msgs.append(
-                    ToolMessage(
-                        tool_call_id=tc_id,
-                        name="task",
-                        content=res.model_dump_json(ensure_ascii=False),
+                kind = item[0]
+                if kind == "hyp_missing":
+                    _, tc_id, hid = item
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name="verify_hypothesis",
+                            content=json.dumps({"ok": False, "reason": f"未找到猜测 ID: {hid}"}, ensure_ascii=False),
+                        )
                     )
-                )
+                elif kind == "hyp":
+                    _, tc_id, updated, errs, als = item
+                    metrics["hypothesis_checks"] += 1
+                    if errs:
+                        metrics["source_error_events"] += len(errs)
+                    for k, vals in als.items():
+                        dst = known_aliases.setdefault(k, [])
+                        for v in vals:
+                            if v not in dst:
+                                dst.append(v)
+                    for idx_h, h in enumerate(hypotheses):
+                        if h.get("id") == updated.id:
+                            hypotheses[idx_h] = updated.model_dump()
+                            break
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name="verify_hypothesis",
+                            content=updated.model_dump_json(ensure_ascii=False),
+                        )
+                    )
+                elif kind == "task":
+                    _, tc_id, res = item
+                    metrics["subagent_runs"] += 1
+                    if res.source_errors:
+                        metrics["source_error_events"] += len(res.source_errors)
+                    for k, vals in res.aliases.items():
+                        dst = known_aliases.setdefault(k, [])
+                        for v in vals:
+                            if v not in dst:
+                                dst.append(v)
+                    sub_results.append(res.model_dump())
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name="task",
+                            content=res.model_dump_json(ensure_ascii=False),
+                        )
+                    )
 
+        brief_dict["hypotheses"] = hypotheses
         messages.extend(new_tool_msgs)
         out: dict[str, Any] = {
             "brief": brief_dict,
-            "brief_drafts": brief_drafts,
+            "hypotheses": hypotheses,
             "messages": messages,
             "known_aliases": known_aliases,
             "subagent_results": sub_results,
@@ -842,12 +781,12 @@ def build_flow_runtime(
             }
         t0 = time.perf_counter()
         emitter.emit("node_start", span_id="finalize", agent="lead", title="证据链终审与诚实收口", status="running")
-        brief_obj = ResearchBrief.model_validate(state.get("brief") or {})
+        brief_dict = state.get("brief") or {}
+        hard_constraints = brief_dict.get("hard_constraints") or []
         sub_digest = [
             {
                 "task_id": r.get("task_id"),
                 "agent_type": r.get("agent_type"),
-                "draft_id": r.get("draft_id"),
                 "status": r.get("status"),
                 "verdict": r.get("verdict"),
                 "candidates": r.get("candidates"),
@@ -862,8 +801,9 @@ def build_flow_runtime(
         ) or "（无引用）"
         prompt = FINALIZE_PROMPT.format(
             question=state["question"],
-            answer_format=brief_obj.answer_format,
-            constraints_json=json.dumps(brief_obj.hard_constraints, ensure_ascii=False),
+            answer_format=brief_dict.get("answer_format") or "短客观答案",
+            constraints_json=json.dumps(hard_constraints, ensure_ascii=False),
+            hypotheses_json=json.dumps(state.get("hypotheses") or [], ensure_ascii=False),
             summary_text=state.get("summary_text") or "（无）",
             subagent_summary=json.dumps(sub_digest, ensure_ascii=False, indent=2),
             citations_text=cit_text,
@@ -875,7 +815,7 @@ def build_flow_runtime(
         rat = str(obj.get("rationale") or "").strip()
         cids = [str(c).strip() for c in (obj.get("citation_ids") or []) if str(c).strip()]
         checks_raw = obj.get("constraint_checklist") or []
-        min_c = min(len(brief_obj.hard_constraints), 2) or 1
+        min_c = min(len(hard_constraints), 2) or 1
         is_complete, issues, norm_checks = validate_evidence_chain(
             constraint_checklist=checks_raw,
             citation_ids=cids,
@@ -936,7 +876,7 @@ def restore_state_from_checkpoint(cp: dict[str, Any]) -> FlowState:
     return FlowState(
         question=cp.get("question", ""),
         brief=cp.get("brief") or {},
-        brief_drafts=cp.get("brief_drafts") or [],
+        hypotheses=cp.get("hypotheses") or [],
         messages=messages_from_dict(cp.get("messages") or []),
         summary_text=cp.get("summary_text", ""),
         known_aliases=cp.get("known_aliases") or {},

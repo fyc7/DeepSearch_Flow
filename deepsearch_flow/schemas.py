@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""核心 Pydantic 数据契约：显式区分报错/零结果、重排打分、实证别名、事务式简报副本与证据链门禁。"""
+"""核心 Pydantic 数据契约（v0.4.0）：
+- 只读硬约束（hard_constraints）与待验猜测（hypotheses）彻底分离
+- 去掉复杂的“临时简报副本/质疑机制”，改为轻量猜测核验（pending → verified / discarded）
+- 保留：SearchBatch 报错透传、重排打分、实证别名、可核验引用与证据链完备性门禁
+"""
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
@@ -63,15 +67,15 @@ class CompressedEvidence(BaseModel):
     relevant: bool = True
 
 
-class BriefDraft(BaseModel):
-    """临时简报副本：多次尝试或出现冲突时派生，经实证验证通过才写回主简报，否则丢弃。"""
-    draft_id: str
-    target_assumption: str
-    new_hypothesis: str
-    reason: str = ""
-    status: Literal["testing", "committed", "discarded"] = "testing"
-    evidence_cids: list[str] = Field(default_factory=list)
-    resolution: str = ""
+class HypothesisItem(BaseModel):
+    """模型给出的待验猜测（方案 B）：核验前不算事实，严禁当成下游前提。"""
+    id: str  # 例如 "H1"
+    claim: str
+    mapped_constraint: str = ""
+    suggested_query: str = ""
+    status: Literal["pending", "verified", "discarded"] = "pending"
+    evidence: str = ""
+    citation_ids: list[str] = Field(default_factory=list)
 
 
 class ConstraintCheck(BaseModel):
@@ -83,15 +87,13 @@ class ConstraintCheck(BaseModel):
 
 
 class ResearchBrief(BaseModel):
-    """带版本号的可质疑研究简报（仅当临时副本取得实证后才写回升级版本）。"""
-    version: int = 1
+    """硬约束与猜测彻底分家：hard_constraints 为只读铁律，hypotheses 默认 pending 待验。"""
     core_question: str = ""
     answer_format: str = "短客观答案"
     hard_constraints: list[str] = Field(default_factory=list)
-    initial_clues: list[str] = Field(default_factory=list)
+    hypotheses: list[HypothesisItem] = Field(default_factory=list)
     plan_steps: list[str] = Field(default_factory=list)
     done_criteria: list[str] = Field(default_factory=list)
-    revision_history: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SubagentResult(BaseModel):
@@ -100,12 +102,11 @@ class SubagentResult(BaseModel):
     agent_type: Literal["explorer", "verifier"]
     instruction: str
     context_mode: Literal["isolated", "snapshot"] = "isolated"
-    draft_id: str = ""
     status: Literal["ok", "timed_out", "error", "no_evidence", "budget_blocked"] = "ok"
     summary: str = ""
     candidates: list[str] = Field(default_factory=list)
     aliases: dict[str, list[str]] = Field(default_factory=dict)
-    verdict: Optional[Literal["supported", "rejected", "insufficient", "premise_conflict"]] = None
+    verdict: Optional[Literal["supported", "rejected", "insufficient"]] = None
     citation_ids: list[str] = Field(default_factory=list)
     source_errors: dict[str, str] = Field(default_factory=dict)
     tool_calls: int = 0
@@ -136,8 +137,8 @@ class RunSummary(BaseModel):
     citation_ids: list[str] = Field(default_factory=list)
     chain_complete: Optional[bool] = None
     constraint_checklist: list[dict[str, Any]] = Field(default_factory=list)
-    brief_version: int = 1
-    committed_revisions: int = 0
+    hypotheses: list[dict[str, Any]] = Field(default_factory=list)
+    hypothesis_checks: int = 0
     exact_match: Optional[bool] = None
     citation_ok: Optional[bool] = None
     failure_category: str = ""

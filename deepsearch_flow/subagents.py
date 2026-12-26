@@ -1,9 +1,8 @@
 # -*- coding: utf-8 -*-
-"""专职子代理执行器（explorer / verifier · v0.2.0）：
-- 修复末轮空总结 Bug：若达到 max_turns 仍停在工具调用，追加一次无工具强制总结回合，绝不丢弃已抓证据
-- verifier 支持 4 态裁决：supported / rejected / insufficient / premise_conflict（质疑上游前提）
-- 支持携带临时简报副本（draft_id + draft_context）定向验证替代假设
-- 物理移除 task() 工具（strip_task_tool）+ 单子代理独立 timeout_s 隔离
+"""专职子代理与轻量猜测核验器（v0.4.0）：
+- 移除“质疑前提 / premise_conflict / 临时简报副本”，回归干净的 3 态核验：supported / rejected / insufficient
+- 新增轻量 verify_hypothesis_item()：不计入 subagent_runs，也不占 SubagentLimit 并发配额
+- 保留：末轮无工具强制总结回合、解耦未证实前提、physical strip_task_tool、独立超时隔离
 """
 from __future__ import annotations
 
@@ -19,7 +18,7 @@ from langchain_core.tools import tool
 from .config import FlowConfig, extract_token_usage
 from .events import TraceEmitter
 from .middlewares import BudgetGuard, repair_dangling_tool_calls, strip_task_tool
-from .schemas import BriefDraft, CitationRecord, ResearchBrief, SearchBatch, SubagentResult
+from .schemas import CitationRecord, HypothesisItem, ResearchBrief, SearchBatch, SubagentResult
 from .skills import SkillRegistry
 from .tools.citations import CitationRegistry
 from .tools.compress import compress_document
@@ -33,29 +32,43 @@ EXPLORER_SYSTEM = """你是 DeepSearch_Flow 的 **explorer（宽搜与线索挖�
 
 职责：
 1. 围绕给定任务构造精准、多样化的查询（必要时并用中英文、官方名、港台/早期译名）。
-2. **只按本端已证实的硬约束独立检索**：不要把另一端尚未闭环的猜测词绑死在查询里；先挖出真实候选名与特征属性，留给下游交叉对撞。
+2. **只按本端已证实的硬约束独立检索**：不要把另一端尚未核实的猜测词绑死在查询里；先挖出真实候选名与特征属性，留给下游交叉核验。
 3. 检查搜索回执里的 `source_errors` 和 `empty_reason`：若是源报错，换词重试，绝不误判为“不存在”。
 4. 若网页实证了某实体的其他正式名/别名，必须完整记入最终 JSON 的 `aliases` 中。
-5. 发现多个合理候选时全部列出，交给下游 `verifier` 独立反向核验。
+5. 发现多个合理候选时全部列出，交给下游 `verifier` 独立核验。
 6. 遇阻时可调用 `load_skill("deep_search")` 展开完整策略。
 
 完成搜查后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
 {{"summary": "简洁实证结论（附 [C#] 引用）", "candidates": ["候选1", "候选2"], "aliases": {{"候选1": ["别名A", "英文名"]}}, "citation_ids": ["C1", "C2"]}}"""
 
-VERIFIER_SYSTEM = """你是 DeepSearch_Flow 的 **verifier（独立反向核验与前提质疑子代理）**。
-你运行在隔离隔间中，一次只核验一个候选实体或一条替代假设，只能使用提供的搜索与技能工具（不能再派生子代理）。
+VERIFIER_SYSTEM = """你是 DeepSearch_Flow 的 **verifier（独立核验子代理）**。
+你运行在隔离隔间中，一次只核验一个候选实体或交叉对应关系，只能使用提供的搜索与技能工具（不能再派生子代理）。
 
-核心原则（反推核验 + 可质疑上游一切结论）：
-1. **假设候选就是答案，反向逐条核对原题硬约束**：缺直接证据只能判 `insufficient`，不得因“未见反证”判 `supported`。
-2. **区分“候选错了”还是“上游简报/前提理解偏了”**：
-   - 若某候选已吻合多项强约束，唯独与上游某条假设/分类/译名矛盾，先用该候选的真实实体反向检索验证冲突点；
-   - 若反向检索表明**上游前提可能窄化或有误**，且当前尚未全链闭合，裁决为 **`premise_conflict`**，并在 `summary` 中清晰写明“冲突的旧假设 + 建议的替代方向 + 实证引用 [C#]”；
-   - 若反向核验已拿到完整实证把断链彻底接通，直接裁决为 `supported` 并给出全部关键 `[C#]`。
-3. 严防同名不同义污染（核对领域、主体、年代是否一致）。
+核心原则（始终忠实原题硬约束）：
+1. **逐条对照原题硬约束核验**：缺直接原文证据只能判 `insufficient`，不得因“未见反证”判 `supported`。
+2. **防同名不同义污染**：核对领域、主体、年代是否与题意一致。
+3. 若候选属性高度吻合但字面名称对不上，先做一次反向检索核实是否存在别名或正式对应关系；核实通过则判 `supported` 并附 `[C#]`，否则诚实判 `rejected` 或 `insufficient`。
 4. 必要时调用 `load_skill("verify_entity")` 展开完整核验守则。
 
 完成核验后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
-{{"verdict": "supported|rejected|insufficient|premise_conflict", "summary": "逐条硬约束核验依据与冲突分析（注明 [C#]）", "candidates": ["通过或强候选名"], "aliases": {{"实体": ["实证别名"]}}, "citation_ids": ["C1"]}}"""
+{{"verdict": "supported|rejected|insufficient", "summary": "逐条硬约束核验依据（注明 [C#]）", "candidates": ["通过则填候选名，否则空数组"], "aliases": {{"实体": ["实证别名"]}}, "citation_ids": ["C1"]}}"""
+
+HYPOTHESIS_VERIFY_PROMPT = """你是严谨的猜测核验员。请仅依据下面的真实检索证据，判断这条待验猜测是否成立。
+
+原题：{question}
+待验猜测 ({hid})：{claim}
+对应硬约束：{mapped_constraint}
+
+检索回执与压缩证据：
+{evidence_json}
+
+判定规则：
+- `verified`：原文直接证实了该猜测，且符合原题硬约束（必须填真实有效的 citation_ids）。
+- `discarded`：原文直接反驳了该猜测，或说明该猜测窄化/跑偏、与原题不符（也允许无命中且明确换方向时判 discarded；但若因 source_errors 导致 0 条，则维持 pending）。
+- `pending`：搜索源报错或证据不足，暂无法确认或否定。
+
+严格只输出 JSON（不要 markdown 代码块）：
+{{"status": "verified|discarded|pending", "evidence": "简洁中文依据（≤120字）", "citation_ids": ["C1"]}}"""
 
 
 def _parse_json_dict(text: str) -> Optional[dict]:
@@ -210,7 +223,7 @@ async def execute_search_pipeline(
                     quote=q_txt,
                     claim_hint=objective,
                     source_agent=agent_label,
-                    verified=(agent_label.startswith("verifier")),
+                    verified=(agent_label.startswith("verifier") or agent_label.startswith("hyp:")),
                 )
                 registered_cids.append(rec.id)
         emitter.emit(
@@ -272,6 +285,105 @@ async def execute_search_pipeline(
     return json.dumps(payload, ensure_ascii=False), cids_all, aliases_acc
 
 
+async def verify_hypothesis_item(
+    *,
+    hypothesis: HypothesisItem,
+    query: str,
+    question: str,
+    cfg: FlowConfig,
+    flash_llm: Any,
+    searcher: MultiSourceSearcher,
+    fetcher: HybridFetcher | SimpleFetcher | JinaReaderFetcher,
+    citations: CitationRegistry,
+    workspace: RunWorkspace,
+    emitter: TraceEmitter,
+    budget: BudgetGuard,
+    token_sink: Callable[[dict[str, int]], None],
+) -> tuple[HypothesisItem, dict[str, str], dict[str, list[str]]]:
+    """轻量单步猜测核验（不计入 subagent_runs，也不占 SubagentLimit 并发配额）。"""
+    t0 = time.perf_counter()
+    agent_label = f"hyp:{hypothesis.id}"
+    span_id = f"hyp_{hypothesis.id}_{int(time.time() * 1000) % 100000}"
+    final_query = (query or hypothesis.suggested_query or hypothesis.claim).strip()
+    seen_urls: set[str] = set()
+    source_errors_acc: dict[str, str] = {}
+
+    budget.consume_tools(1)
+    ev_json, cids, als = await execute_search_pipeline(
+        query=final_query,
+        objective=f"核验猜测 {hypothesis.id}：{hypothesis.claim}",
+        question=question,
+        agent_label=agent_label,
+        parent_span_id=span_id,
+        cfg=cfg,
+        searcher=searcher,
+        fetcher=fetcher,
+        flash_llm=flash_llm,
+        citations=citations,
+        workspace=workspace,
+        emitter=emitter,
+        token_sink=token_sink,
+        budget=budget,
+        seen_urls=seen_urls,
+        source_errors_acc=source_errors_acc,
+    )
+
+    prompt = HYPOTHESIS_VERIFY_PROMPT.format(
+        question=question,
+        hid=hypothesis.id,
+        claim=hypothesis.claim,
+        mapped_constraint=hypothesis.mapped_constraint or "无",
+        evidence_json=ev_json[:4500],
+    )
+    status = "pending"
+    evidence_note = ""
+    out_cids: list[str] = []
+    try:
+        resp = await flash_llm.ainvoke([HumanMessage(content=prompt)])
+        token_sink(extract_token_usage(resp))
+        obj = _parse_json_dict(str(getattr(resp, "content", "") or "")) or {}
+        raw_st = str(obj.get("status") or "pending").strip().lower()
+        if raw_st in ("verified", "discarded", "pending"):
+            status = raw_st
+        evidence_note = str(obj.get("evidence") or "").strip()[:240]
+        raw_cids = [str(x).strip() for x in (obj.get("citation_ids") or []) if str(x).strip()]
+        out_cids = list(dict.fromkeys(raw_cids or cids))
+    except Exception as exc:
+        status = "pending"
+        evidence_note = f"核验调用异常：{type(exc).__name__}"
+
+    # 门禁：判 verified 必须真有已登记的有效引用
+    if status == "verified" and not citations.has_valid_citations(out_cids):
+        status = "pending"
+        evidence_note = (evidence_note + "（缺少有效引用，暂维持 pending）").strip()
+    if status == "verified":
+        citations.mark_verified(out_cids)
+
+    updated = hypothesis.model_copy(
+        update={
+            "status": status,
+            "evidence": evidence_note,
+            "citation_ids": out_cids if status == "verified" else out_cids[:4],
+        }
+    )
+    emitter.emit(
+        "hypothesis_verified",
+        span_id=span_id,
+        parent_id="lead",
+        agent=agent_label,
+        title=f"猜测核验 {updated.id} [{updated.status}]：{updated.claim[:38]}",
+        status="ok" if status == "verified" else ("warn" if status == "pending" else "muted"),
+        elapsed_ms=int((time.perf_counter() - t0) * 1000),
+        data={
+            **updated.model_dump(),
+            "query": final_query,
+            "counts_as_subagent": False,
+            "source_errors": source_errors_acc,
+        },
+    )
+    return updated, source_errors_acc, als
+
+
 async def run_subagent(
     *,
     task_id: str,
@@ -293,26 +405,23 @@ async def run_subagent(
     emitter: TraceEmitter,
     budget: BudgetGuard,
     token_sink: Callable[[dict[str, int]], None],
-    draft: Optional[BriefDraft] = None,
     cancel_event: Optional[asyncio.Event] = None,
 ) -> SubagentResult:
     """在独立隔间运行一次 explorer 或 verifier 子代理，强制超时隔离并禁止递归派生。"""
     t0 = time.perf_counter()
     agent_label = f"{agent_type}:{task_id}"
     span_id = f"sub_{task_id}"
-    draft_id = draft.draft_id if draft is not None else ""
     emitter.emit(
         "subagent_start",
         span_id=span_id,
         parent_id="lead",
         agent=agent_label,
-        title=f"启动 {agent_type} ({context_mode}" + (f" · 副本 {draft_id}" if draft_id else "") + f"): {instruction[:48]}",
+        title=f"启动 {agent_type} ({context_mode}): {instruction[:48]}",
         status="running",
         data={
             "task_id": task_id,
             "agent_type": agent_type,
             "context_mode": context_mode,
-            "draft_id": draft_id,
             "focus_entity": focus_entity,
             "instruction": instruction,
         },
@@ -390,22 +499,16 @@ async def run_subagent(
     sys_base = EXPLORER_SYSTEM if agent_type == "explorer" else VERIFIER_SYSTEM
     sys_prompt = f"{sys_base}\n\n{skills.render_index_prompt()}"
 
+    verified_hyps = [f"- [{h.id}] {h.claim} ({','.join(h.citation_ids)})" for h in brief.hypotheses if h.status == "verified"]
     context_lines = [
         f"原始问题：{question}",
-        f"硬约束：{'；'.join(brief.hard_constraints) or '详见原题'}",
-        f"当前主简报版本：v{brief.version}",
+        f"硬约束（只读铁律）：{'；'.join(brief.hard_constraints) or '详见原题'}",
         f"当前子任务：{instruction}",
     ]
+    if verified_hyps:
+        context_lines.append("已核实事实（可放心引用）：\n" + "\n".join(verified_hyps))
     if focus_entity:
         context_lines.append(f"重点核验对象：{focus_entity}")
-    if draft is not None:
-        context_lines.append(
-            f"【临时简报副本 {draft.draft_id}（待验证，尚未写回主简报）】\n"
-            f"- 质疑的旧假设：{draft.target_assumption}\n"
-            f"- 替代新假设：{draft.new_hypothesis}\n"
-            f"- 质疑理由：{draft.reason}\n"
-            "请围绕该临时副本的替代新假设重点查证，给出明确实证与引用 ID。"
-        )
     if context_mode == "snapshot":
         if snapshot_summary.strip():
             context_lines.append(f"阶段精简快照（snapshot）：\n{snapshot_summary.strip()}")
@@ -430,7 +533,6 @@ async def run_subagent(
                     agent_type=agent_type,
                     instruction=instruction,
                     context_mode=context_mode,
-                    draft_id=draft_id,
                     status="budget_blocked",
                     summary=f"总预算触发熔断：{reason}",
                     citation_ids=cids_seen,
@@ -479,7 +581,6 @@ async def run_subagent(
                     out = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
                 messages.append(ToolMessage(tool_call_id=tc_id, name=name, content=str(out)))
 
-        # 修复空总结 Bug：若耗尽 max_turns 仍停在工具调用，或未产生有效正文，追加一次无工具强制总结回合
         if ended_with_tools or not final_text:
             messages, _ = repair_dangling_tool_calls(
                 messages, emitter=emitter, agent=agent_label, parent_id=span_id
@@ -515,7 +616,7 @@ async def run_subagent(
 
         verdict = obj.get("verdict")
         if agent_type == "verifier":
-            if verdict not in ("supported", "rejected", "insufficient", "premise_conflict"):
+            if verdict not in ("supported", "rejected", "insufficient"):
                 verdict = "insufficient"
             if verdict == "supported":
                 citations.mark_verified([str(x) for x in (obj.get("citation_ids") or cids_seen)])
@@ -533,7 +634,6 @@ async def run_subagent(
             agent_type=agent_type,
             instruction=instruction,
             context_mode=context_mode,
-            draft_id=draft_id,
             status=status,
             summary=summary,
             candidates=candidates,
@@ -554,7 +654,6 @@ async def run_subagent(
             agent_type=agent_type,
             instruction=instruction,
             context_mode=context_mode,
-            draft_id=draft_id,
             status="timed_out",
             summary=f"子代理超时（>{timeout_s:.0f}s），已安全隔离并保留同批其他成果。",
             citation_ids=cids_seen,
@@ -570,7 +669,6 @@ async def run_subagent(
             agent_type=agent_type,
             instruction=instruction,
             context_mode=context_mode,
-            draft_id=draft_id,
             status="error",
             summary="用户已停止任务。",
             citation_ids=cids_seen,
@@ -586,7 +684,6 @@ async def run_subagent(
             agent_type=agent_type,
             instruction=instruction,
             context_mode=context_mode,
-            draft_id=draft_id,
             status="error",
             summary=f"子代理异常：{type(exc).__name__}: {str(exc)[:200]}",
             citation_ids=cids_seen,
@@ -609,7 +706,7 @@ async def run_subagent(
         span_id=span_id,
         parent_id="lead",
         agent=agent_label,
-        title=f"完成 {agent_type} [{result.status}]" + (f" · {result.verdict}" if result.verdict else "") + (f" · 副本 {draft_id}" if draft_id else ""),
+        title=f"完成 {agent_type} [{result.status}]" + (f" · {result.verdict}" if result.verdict else ""),
         status="ok" if result.status == "ok" else ("warn" if result.status in ("timed_out", "no_evidence", "budget_blocked") else "error"),
         elapsed_ms=result.elapsed_ms,
         data=result.model_dump(),

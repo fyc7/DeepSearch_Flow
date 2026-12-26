@@ -73,9 +73,9 @@ def test_skill_registry_progressive_load():
     reg = SkillRegistry(PROJECT_ROOT / "skills")
     index_prompt = reg.render_index_prompt()
     assert "deep_search" in index_prompt and "verify_entity" in index_prompt
-    assert "反向验证思维" not in index_prompt  # 正文未提前塞入索引
+    assert "只忠实于原题硬约束" not in index_prompt  # 正文未提前塞入索引
     body = reg.load_skill("verify_entity")
-    assert body is not None and "反向验证思维" in body
+    assert body is not None and "只忠实于原题硬约束" in body
 
 
 def test_citations_and_quasi_exact_match():

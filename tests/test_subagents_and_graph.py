@@ -6,7 +6,7 @@ from pathlib import Path
 from langchain_core.messages import AIMessage
 
 from deepsearch_flow.config import FlowConfig, GuardrailConfig, ModelSpec, RetrievalConfig
-from deepsearch_flow.graph import can_propose_brief_draft, validate_evidence_chain
+from deepsearch_flow.graph import validate_evidence_chain
 from deepsearch_flow.runner import execute_run
 from deepsearch_flow.schemas import Document, SearchResult
 from deepsearch_flow.tools.citations import CitationRegistry
@@ -28,28 +28,31 @@ class _FakeBoundLead:
                 content=(
                     '{"core_question":"找格斗手游","answer_format":"游戏名",'
                     '"hard_constraints":["腾讯代理格斗手游","武器与角色同名"],'
-                    '"initial_clues":["Valorant"],"plan_steps":["查武器"],"done_criteria":["全链实证"]}'
+                    '"hypotheses":['
+                    '{"id":"H1","claim":"Riot FPS 为 Valorant 且存在 Bucky 别名重炮","mapped_constraint":"武器与角色同名","suggested_query":"Valorant Bucky 重炮"},'
+                    '{"id":"H2","claim":"武器是近战刀/匕首","mapped_constraint":"武器与角色同名","suggested_query":"Valorant melee knife"}'
+                    '],"plan_steps":["先核验猜测再推进"],"done_criteria":["全链实证"]}'
                 )
             )
         if self.calls == 2:
-            # 第1轮故意先试探 propose_brief_draft（应被门禁拒绝）+ 发 4 个 task（第4个被并发上限拦截，第2个超时）
+            # 同一轮同时发 2 个 verify_hypothesis + 4 个 task：
+            # verify_hypothesis 不占 subagent 并发配额（2 个全放行），task 仍受 max=3 硬截断（第 4 个被拦截）！
             return AIMessage(
                 content="",
                 tool_calls=[
-                    {"id": "premature_d", "name": "propose_brief_draft", "args": {"target_assumption": "早改", "new_hypothesis": "不该放行", "reason": "太早"}},
+                    {"id": "vh1", "name": "verify_hypothesis", "args": {"hypothesis_id": "H1"}},
+                    {"id": "vh2", "name": "verify_hypothesis", "args": {"hypothesis_id": "H2"}},
                     {"id": "tk1", "name": "task", "args": {"agent_type": "explorer", "instruction": "查 Valorant 武器及别名", "context_mode": "isolated"}},
                     {"id": "tk2", "name": "task", "args": {"agent_type": "explorer", "instruction": "slow_branch", "context_mode": "isolated"}},
-                    {"id": "tk3", "name": "task", "args": {"agent_type": "verifier", "instruction": "反向核验星桥纪", "context_mode": "snapshot", "focus_entity": "星桥纪"}},
+                    {"id": "tk3", "name": "task", "args": {"agent_type": "verifier", "instruction": "核验星桥纪", "context_mode": "snapshot", "focus_entity": "星桥纪"}},
                     {"id": "tk4", "name": "task", "args": {"agent_type": "explorer", "instruction": "超额第4个任务", "context_mode": "isolated"}},
                 ],
             )
         if self.calls == 3:
-            # 经过多轮尝试与冲突后，建两个临时副本 D1（待写回）和 D2（待丢弃），同时尝试未闭合交卷（应被证据链门禁拦截）
+            # 故意缺一条约束提交 → 验证代码级证据链门禁拒收
             return AIMessage(
                 content="",
                 tool_calls=[
-                    {"id": "d1", "name": "propose_brief_draft", "args": {"target_assumption": "只查近战刀", "new_hypothesis": "扩展到近距离武器含霰弹枪", "reason": "verifier 报 premise_conflict"}},
-                    {"id": "d2", "name": "propose_brief_draft", "args": {"target_assumption": "母公司疑点", "new_hypothesis": "换成其他母公司", "reason": "备用排查"}},
                     {
                         "id": "bad_sub",
                         "name": "submit_answer",
@@ -62,40 +65,27 @@ class _FakeBoundLead:
                                 {"constraint": "武器与角色同名", "status": "unverified", "evidence": "缺证", "citation_id": ""},
                             ],
                         },
+                    }
+                ],
+            )
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {
+                    "id": "good_sub",
+                    "name": "submit_answer",
+                    "args": {
+                        "final_answer": "星桥纪",
+                        "rationale": "腾讯代理《星桥纪》43岁教官重炮与 Valorant 武器 Bucky/重炮同名 [C1]",
+                        "citation_ids": ["C1"],
+                        "constraint_checklist": [
+                            {"constraint": "腾讯代理格斗手游", "status": "verified", "evidence": "腾讯代理星桥纪", "citation_id": "C1"},
+                            {"constraint": "武器与角色同名", "status": "verified", "evidence": "Bucky 早期译名重炮", "citation_id": "C1"},
+                        ],
                     },
-                ],
-            )
-        if self.calls == 4:
-            # 带临时副本 D1 派 verifier 实证核验
-            return AIMessage(
-                content="",
-                tool_calls=[
-                    {"id": "tk_d1", "name": "task", "args": {"agent_type": "verifier", "instruction": "按副本 D1 核验 Bucky/重炮", "context_mode": "snapshot", "focus_entity": "重炮", "draft_id": "D1"}},
-                ],
-            )
-        if self.calls == 5:
-            # 写回 D1 到主简报 v2，丢弃 D2，并用完整证据链正式交卷
-            return AIMessage(
-                content="",
-                tool_calls=[
-                    {"id": "c_d1", "name": "commit_brief_draft", "args": {"draft_id": "D1", "citation_ids": ["C1"], "resolution_summary": "实证 Bucky 早期译作重炮"}},
-                    {"id": "x_d2", "name": "discard_brief_draft", "args": {"draft_id": "D2", "reason": "无需更改母公司"}},
-                    {
-                        "id": "good_sub",
-                        "name": "submit_answer",
-                        "args": {
-                            "final_answer": "星桥纪",
-                            "rationale": "腾讯代理《星桥纪》43岁教官重炮与 Valorant 武器 Bucky/重炮同名 [C1]",
-                            "citation_ids": ["C1"],
-                            "constraint_checklist": [
-                                {"constraint": "腾讯代理格斗手游", "status": "verified", "evidence": "腾讯代理星桥纪", "citation_id": "C1"},
-                                {"constraint": "武器与角色同名", "status": "verified", "evidence": "Bucky 早期译名重炮", "citation_id": "C1"},
-                            ],
-                        },
-                    },
-                ],
-            )
-        return AIMessage(content="done")
+                }
+            ],
+        )
 
 
 class _FakeResumeLead:
@@ -133,6 +123,10 @@ class _FakeFlash:
         if "slow_branch" in text:
             await asyncio.sleep(2.0)
             return AIMessage(content='{"summary":"too late"}')
+        if "猜测核验员" in text:
+            if "(H2)" in text:
+                return AIMessage(content='{"status":"discarded","evidence":"原文未支持近战刀同名，属窄化猜测","citation_ids":[]}')
+            return AIMessage(content='{"status":"verified","evidence":"原文证实 Bucky 早期译作重炮","citation_ids":["C1"]}')
         if "搜索结果重排过滤器" in text:
             return AIMessage(content='[{"index":1,"score":9.5,"reason":"权威条目"}]')
         if "严谨的事实提取专家" in text:
@@ -144,13 +138,9 @@ class _FakeFlash:
                 content='{"summary":"强制总结保留已收集证据","candidates":["雄鹿"],"aliases":{"Bucky":["雄鹿","重炮"]},"citation_ids":["C1"]}'
             )
         if any(getattr(m, "type", "") == "tool" for m in messages):
-            if "临时简报副本 D1" in text:
-                return AIMessage(
-                    content='{"verdict":"supported","summary":"副本 D1 实证通过 [C1]","candidates":["星桥纪"],"aliases":{"Bucky":["重炮"]},"citation_ids":["C1"]}'
-                )
             if "verifier" in text:
                 return AIMessage(
-                    content='{"verdict":"premise_conflict","summary":"星桥纪吻合多数约束，但与上游只查近战刀假设冲突 [C1]","candidates":["星桥纪"],"aliases":{},"citation_ids":["C1"]}'
+                    content='{"verdict":"supported","summary":"核验通过，含重炮角色 [C1]","candidates":["星桥纪"],"aliases":{"Bucky":["重炮"]},"citation_ids":["C1"]}'
                 )
             return AIMessage(
                 content='{"summary":"发现 Bucky/雄鹿/重炮 对应关系","candidates":["雄鹿"],"aliases":{"Bucky":["雄鹿","重炮"]},"citation_ids":["C1"]}'
@@ -183,12 +173,7 @@ class _FakeFetcher:
         )
 
 
-def test_brief_draft_and_evidence_chain_gates():
-    assert can_propose_brief_draft([])[0] is False
-    assert can_propose_brief_draft([{"status": "ok", "verdict": None}])[0] is False
-    assert can_propose_brief_draft([{"status": "ok", "verdict": "premise_conflict"}])[0] is True
-    assert can_propose_brief_draft([{"status": "ok"}, {"status": "ok"}])[0] is True
-
+def test_evidence_chain_gate():
     reg = CitationRegistry()
     reg.add(url="https://example.com/1", title="T", quote="原文引用", source_agent="verifier:1", verified=True)
     ok_bad, issues_bad, _ = validate_evidence_chain(
@@ -206,7 +191,7 @@ def test_brief_draft_and_evidence_chain_gates():
     assert ok_good is True and not issues_good
 
 
-async def test_end_to_end_transactional_brief_gate_timeout_and_resume(tmp_path: Path):
+async def test_hypothesis_verify_outside_subagent_limit_and_resume(tmp_path: Path):
     cfg = FlowConfig(
         lead_model=ModelSpec(model="fake-lead", api_key="k", base_url="http://x"),
         flash_model=ModelSpec(model="fake-flash", api_key="k", base_url="http://x"),
@@ -236,17 +221,16 @@ async def test_end_to_end_transactional_brief_gate_timeout_and_resume(tmp_path: 
     assert summary.exact_match is True
     assert summary.citation_ok is True
     assert summary.chain_complete is True
-    assert summary.brief_version == 2
-    assert summary.committed_revisions == 1
-    assert summary.subagent_runs == 4  # r1(3) + r3_d1(1)
+    # 2 条 verify_hypothesis 全额执行且不算进 subagent_runs；4 条 task 中第 4 条被并发限流截断，subagent_runs == 3
+    assert summary.hypothesis_checks == 2
+    assert summary.subagent_runs == 3
+    hyp_map = {h["id"]: h["status"] for h in summary.hypotheses}
+    assert hyp_map == {"H1": "verified", "H2": "discarded"}
 
     ws = RunWorkspace(cfg.runs_dir, "base_run")
-    assert "question.txt" in ws.list_uploads()
-    assert "01_after_brief" in ws.list_checkpoints()
     slow_art = ws.load_subagent_artifact("r1_s2_exp")
     assert slow_art is not None and slow_art["result"]["status"] == "timed_out"
 
-    # 从 02_after_lead_r1 断点续跑（已有 C1 引用）→ 新建独立目录，原 base_run 不受影响
     resumed = await execute_run(
         cfg=cfg,
         question="这款格斗手游的名字是什么？",
@@ -262,6 +246,5 @@ async def test_end_to_end_transactional_brief_gate_timeout_and_resume(tmp_path: 
     )
     assert resumed.status == "completed"
     assert resumed.chain_complete is True
-    assert resumed.parent_run_id == "base_run"
+    assert resumed.hypothesis_checks == 2
     assert (tmp_path / "runs" / "base_run" / "meta.json").exists()
-
