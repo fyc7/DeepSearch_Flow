@@ -382,26 +382,74 @@ body {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 2px;
 }
 .review-box {
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 7px 9px;
+  padding: 0 9px 7px;
   background: var(--surface-subtle);
-  max-height: 118px;
+  height: 132px;
+  min-height: 64px;
+  max-height: 60vh;
   overflow-y: auto;
 }
 .review-box.ok { border-color: #a7f3d0; background: #f0fdf4; }
 .review-box.no { border-color: #fecaca; background: #fef2f2; }
 .review-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 7px 0 5px;
   font-size: 11px;
   font-weight: 600;
-  margin-bottom: 5px;
   color: var(--text-secondary);
 }
-.review-box.ok .review-head { color: var(--ok); }
-.review-box.no .review-head { color: var(--err); }
+.review-box.ok .review-head { color: var(--ok); background: #f0fdf4; }
+.review-box.no .review-head { color: var(--err); background: #fef2f2; }
+.pin-btn {
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  background: rgba(255, 255, 255, 0.78);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.pin-btn:hover { background: #fff; color: var(--text); }
+.review-box.ok .pin-btn.active { background: var(--ok); border-color: var(--ok); color: #fff; }
+.review-box.no .pin-btn.active { background: var(--err); border-color: var(--err); color: #fff; }
+.review-resizer {
+  height: 8px;
+  margin: 2px 0 6px;
+  cursor: ns-resize;
+  position: relative;
+  border-radius: 4px;
+}
+.review-resizer::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 44px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  transition: background 0.12s, width 0.12s;
+}
+.review-resizer:hover::after,
+.review-resizer.dragging::after {
+  background: var(--accent);
+  width: 72px;
+}
 .review-item {
   display: flex;
   align-items: flex-start;

@@ -9,6 +9,11 @@ const state = {
   leftTab: "runs",
   rightTab: "detail",
   sse: null,
+  pinReviewOk: false,
+  pinReviewNo: false,
+  reviewHeight: Math.max(64, Math.min(520, Number(localStorage.getItem("dsf_review_h") || 132))),
+  reviewScrollOk: 0,
+  reviewScrollNo: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -339,8 +344,11 @@ function renderRunHeader() {
 
   const reviewHtml = (confirmedItems.length || rejectedItems.length)
     ? `<div class="review-grid">
-        <div class="review-box ok">
-          <div class="review-head">✓ 已查过 · 可以确认（${confirmedItems.length}）</div>
+        <div class="review-box ok" id="review-box-ok" style="height:${state.reviewHeight}px;">
+          <div class="review-head">
+            <span>✓ 已查过 · 可以确认（${confirmedItems.length}）</span>
+            <button type="button" class="pin-btn ${state.pinReviewOk ? "active" : ""}" id="btn-pin-ok" title="开启后始终自动滚动到最末行">${state.pinReviewOk ? "↓ 跟随中" : "↓ 跟随末行"}</button>
+          </div>
           ${confirmedItems.length
             ? confirmedItems.map((it) => `
                 <div class="review-item" title="${esc(it.note || it.text)}">
@@ -349,8 +357,11 @@ function renderRunHeader() {
                 </div>`).join("")
             : `<div class="review-empty">暂无已确认项</div>`}
         </div>
-        <div class="review-box no">
-          <div class="review-head">✗ 已查过 · 不符合（${rejectedItems.length}）</div>
+        <div class="review-box no" id="review-box-no" style="height:${state.reviewHeight}px;">
+          <div class="review-head">
+            <span>✗ 已查过 · 不符合（${rejectedItems.length}）</span>
+            <button type="button" class="pin-btn ${state.pinReviewNo ? "active" : ""}" id="btn-pin-no" title="开启后始终自动滚动到最末行">${state.pinReviewNo ? "↓ 跟随中" : "↓ 跟随末行"}</button>
+          </div>
           ${rejectedItems.length
             ? rejectedItems.map((it) => `
                 <div class="review-item" title="${esc(it.note || it.text)}">
@@ -359,8 +370,14 @@ function renderRunHeader() {
                 </div>`).join("")
             : `<div class="review-empty">暂无确凿不符合项</div>`}
         </div>
-      </div>`
+      </div>
+      <div class="review-resizer" id="review-resizer" title="按住上下拖动调整汇总区高度"></div>`
     : "";
+
+  const prevOk = $("review-box-ok");
+  const prevNo = $("review-box-no");
+  if (prevOk) state.reviewScrollOk = prevOk.scrollTop;
+  if (prevNo) state.reviewScrollNo = prevNo.scrollTop;
 
   hdr.innerHTML = `
     <div class="rh-top">
@@ -384,6 +401,55 @@ function renderRunHeader() {
       ${m.resumed_from_step ? `<span>续跑自 ${esc(m.resumed_from_step)}</span>` : ""}
     </div>
   `;
+
+  const boxOk = $("review-box-ok");
+  const boxNo = $("review-box-no");
+  if (boxOk) boxOk.scrollTop = state.pinReviewOk ? boxOk.scrollHeight : state.reviewScrollOk;
+  if (boxNo) boxNo.scrollTop = state.pinReviewNo ? boxNo.scrollHeight : state.reviewScrollNo;
+
+  const pinOkBtn = $("btn-pin-ok");
+  if (pinOkBtn) {
+    pinOkBtn.addEventListener("click", () => {
+      state.pinReviewOk = !state.pinReviewOk;
+      pinOkBtn.classList.toggle("active", state.pinReviewOk);
+      pinOkBtn.textContent = state.pinReviewOk ? "↓ 跟随中" : "↓ 跟随末行";
+      if (state.pinReviewOk && boxOk) boxOk.scrollTop = boxOk.scrollHeight;
+    });
+  }
+  const pinNoBtn = $("btn-pin-no");
+  if (pinNoBtn) {
+    pinNoBtn.addEventListener("click", () => {
+      state.pinReviewNo = !state.pinReviewNo;
+      pinNoBtn.classList.toggle("active", state.pinReviewNo);
+      pinNoBtn.textContent = state.pinReviewNo ? "↓ 跟随中" : "↓ 跟随末行";
+      if (state.pinReviewNo && boxNo) boxNo.scrollTop = boxNo.scrollHeight;
+    });
+  }
+  const resizer = $("review-resizer");
+  if (resizer) {
+    resizer.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = state.reviewHeight;
+      resizer.classList.add("dragging");
+      const onMove = (ev) => {
+        const nextH = Math.max(64, Math.min(Math.min(520, Math.floor(window.innerHeight * 0.6)), startH + (ev.clientY - startY)));
+        state.reviewHeight = nextH;
+        const okEl = $("review-box-ok");
+        const noEl = $("review-box-no");
+        if (okEl) { okEl.style.height = `${nextH}px`; if (state.pinReviewOk) okEl.scrollTop = okEl.scrollHeight; }
+        if (noEl) { noEl.style.height = `${nextH}px`; if (state.pinReviewNo) noEl.scrollTop = noEl.scrollHeight; }
+      };
+      const onUp = () => {
+        resizer.classList.remove("dragging");
+        localStorage.setItem("dsf_review_h", String(state.reviewHeight));
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
 }
 
 // ── 将原始事件流归并成“关键节点主线 + 可折叠子代理隔间” ──
