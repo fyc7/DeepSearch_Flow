@@ -320,6 +320,27 @@ async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
     )
     assert h3.status == "stale" and h3.attempts == 3 and rej3 is None and def3 is None
 
+    # 验证 B 组阶梯升级：前 2 次走 lightweight_fast_check，第 3 次（无源报错）自动升档为 escalated_verifier
+    evs = load_trace_events(ws.trace_path)
+    hv = [e for e in evs if e.get("type") == "hypothesis_verified"]
+    assert [e["data"]["mode"] for e in hv] == [
+        "lightweight_fast_check",
+        "lightweight_fast_check",
+        "escalated_verifier",
+    ]
+    assert any(e.get("type") == "hypothesis_escalated" for e in evs)
+
+    # 若前序是源报错（retry_priority=True），第 3 次应保持 lightweight_fast_check，不浪费深度 verifier
+    h_err = HypothesisItem(id="H10", claim="源报错重试猜测", attempts=2, max_attempts=3, retry_priority=True)
+    h_err_out, _, _, _, _ = await verify_hypothesis_item(
+        hypothesis=h_err, query="q_err", question="Q", brief=brief, snapshot_summary="", known_aliases={},
+        cfg=cfg, flash_llm=_NoProofRejectFlash(), searcher=searcher, fetcher=_FakeFetcher(), skills=skills,
+        citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
+    )
+    assert h_err_out.status == "stale"
+    hv_h10 = [e for e in load_trace_events(ws.trace_path) if e.get("type") == "hypothesis_verified" and e.get("agent") == "hyp:H10"]
+    assert hv_h10[-1]["data"]["mode"] == "lightweight_fast_check"
+
 
 async def test_partial_commit_splits_deferred_child(tmp_path: Path):
     """验证：复合猜测部分证实时，已证实前半段落口为 verified，未证实后半段拆出为 deferred 暂放。"""

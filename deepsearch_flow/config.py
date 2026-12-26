@@ -78,6 +78,7 @@ class RetrievalConfig:
     compress_max_doc_chars: int = 3200
     jina_base_url: str = "https://r.jina.ai/"
     jina_api_key: str = ""
+    hyp_escalate_to_verifier: bool = True
 
 
 @dataclass(frozen=True)
@@ -147,6 +148,7 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
         compress_max_doc_chars=max(1000, _env_int("COMPRESS_MAX_DOC_CHARS", 3200)),
         jina_base_url=_env("JINA_READER_BASE_URL", "https://r.jina.ai/"),
         jina_api_key=_env("JINA_API_KEY", ""),
+        hyp_escalate_to_verifier=_env_bool("HYP_ESCALATE_TO_VERIFIER", True),
     )
     runs_dir = Path(_env("DEEPSEARCH_FLOW_RUNS_DIR", str(PROJECT_ROOT / "runs")))
     return FlowConfig(

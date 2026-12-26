@@ -438,13 +438,14 @@ function buildTimelineNodes(events) {
     }
     if (ag.startsWith("hyp:") && t !== "hypothesis_verified") {
       if (!subGroups.has(ag)) {
+        const isEsc = t === "hypothesis_escalated";
         subGroups.set(ag, {
           kind: "subagent",
           id: ag,
           seq: ev.seq,
           agent: ag,
-          title: `猜测核验 ${ag.slice(4)} (轻量快查中…)`,
-          subline: "单次检索 + 快模型裁决执行中…",
+          title: isEsc ? `猜测核验 ${ag.slice(4)} (升档 verifier 深查中…)` : `猜测核验 ${ag.slice(4)} (轻量快查中…)`,
+          subline: isEsc ? "前序无源报错未决，已升档深入 verifier 执行中…" : "单次检索 + 快模型裁决执行中…",
           status: "running",
           verdict: null,
           offset_ms: ev.offset_ms || 0,
@@ -453,6 +454,9 @@ function buildTimelineNodes(events) {
           endSeq: ev.seq,
         });
         nodes.push(subGroups.get(ag));
+      } else if (t === "hypothesis_escalated") {
+        subGroups.get(ag).title = `猜测核验 ${ag.slice(4)} (升档 verifier 深查中…)`;
+        subGroups.get(ag).subline = "前序无源报错未决，已升档深入 verifier 执行中…";
       }
       subGroups.get(ag).children.push(ev);
       continue;

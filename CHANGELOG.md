@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.6.6 (2026-12-26) — B 组阶梯核验：第 3 次无源报错未决自动升档为深度 `verifier`
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **阶梯升级**（`subagents.py`、`config.py`、`.env.example`）：前 2 次猜测核验继续走轻量快查（`lightweight_fast_check`）；**仅当前序无网络/源报错（`not retry_priority`）且进入第 `3/3` 次仍未决时**，自动升档为深度 `verifier` 子代理（`escalated_verifier`，仍不计 `subagent_runs`、不占并发配额）。新增 `HYP_ESCALATE_TO_VERIFIER=true` 开关（设 `false` 可一键切回 A 组纯轻量）。
+- **UI 可视化**（`web/static/app.js`）：捕获 `hypothesis_escalated` 事件，运行中卡片明确显示“升档 `verifier` 深查中…”。
+
+---
+
 ## v0.6.5 (2026-12-26) — 缓存 SSLContext 消除事件循环冻结 + 跳过匿名 Jina 401 + 摘要保底
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。
