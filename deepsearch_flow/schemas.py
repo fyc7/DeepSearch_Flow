@@ -72,13 +72,15 @@ class HypothesisItem(BaseModel):
     - verified：拿到直接原文 [C#] 证实
     - discarded：拿到确凿冲突原文 [C#] 证伪（否则代码禁止标 discarded）
     - pending：未证实也无确凿反证，附 rewrite_queries 供改写扩展重试
+    - deferred：复合猜测拆分后暂放的未证实子项（≠ 证伪），遇新线索可自动唤起
     - stale：达到核验上限（3 次）仍未决，暂停追查但不等于证伪
     """
     id: str  # 例如 "H1"
     claim: str
+    parent_id: str = ""
     mapped_constraint: str = ""
     suggested_query: str = ""
-    status: Literal["pending", "verified", "discarded", "stale"] = "pending"
+    status: Literal["pending", "verified", "discarded", "stale", "deferred"] = "pending"
     attempts: int = 0
     max_attempts: int = 3
     retry_priority: bool = False

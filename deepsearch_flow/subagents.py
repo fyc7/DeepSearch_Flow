@@ -52,10 +52,11 @@ VERIFIER_SYSTEM = """你是 DeepSearch_Flow 的 **verifier（独立核验子代�
 3. **防同名不同义污染**：核对领域、主体、年代是否与题意一致。
 4. 若候选属性高度吻合但字面名称对不上，先做一次反向检索核实是否存在别名或正式对应关系。
 5. 若证据不足（`insufficient`），请在 `rewrite_queries` 中给出 1～2 条放宽范围或补别名的改写/扩展查询。
-6. 必要时调用 `load_skill("verify_entity")` 展开完整核验守则。
+6. **部分证实拆分落袋**：如果一条复合猜测里**一部分已被原文 `[C#]` 直接证实，另一部分尚未证实**，请把已证实原子事实填入 `confirmed_subclaim`，未证实的剩余部分填入 `remaining_subclaim`（系统会自动把已证实部分落袋为 `verified`，把未证实部分拆为 `deferred` 暂放待唤起，绝不白搜！）。
+7. 必要时调用 `load_skill("verify_entity")` 展开完整核验守则。
 
 完成核验后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
-{{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "summary": "逐条硬约束核验依据（注明 [C#]）", "candidates": ["通过则填候选名，否则空数组"], "aliases": {{"实体": ["实证别名"]}}, "citation_ids": ["C1"], "rewrite_queries": ["改写查询1"]}}"""
+{{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "逐条硬约束核验依据（注明 [C#]）", "candidates": ["通过则填候选名，否则空数组"], "aliases": {{"实体": ["实证别名"]}}, "citation_ids": ["C1"], "rewrite_queries": ["改写查询1"]}}"""
 
 
 def _parse_json_dict(text: str) -> Optional[dict]:
@@ -330,7 +331,13 @@ async def run_subagent(
     aliases_seen: dict[str, list[str]] = {}
     source_errors_acc: dict[str, str] = {}
     transcript_log: list[dict[str, Any]] = []
-    extra_meta: dict[str, Any] = {"conflict_confirmed": False, "rejected_pattern": "", "rewrite_queries": []}
+    extra_meta: dict[str, Any] = {
+        "conflict_confirmed": False,
+        "rejected_pattern": "",
+        "rewrite_queries": [],
+        "confirmed_subclaim": "",
+        "remaining_subclaim": "",
+    }
 
     def _local_sink(usage: dict[str, int]) -> None:
         nonlocal local_tokens
@@ -527,6 +534,8 @@ async def run_subagent(
         extra_meta["conflict_confirmed"] = bool(obj.get("conflict_confirmed", False))
         extra_meta["rejected_pattern"] = str(obj.get("rejected_pattern") or "").strip()[:120]
         extra_meta["rewrite_queries"] = [str(q).strip() for q in (obj.get("rewrite_queries") or []) if str(q).strip()][:3]
+        extra_meta["confirmed_subclaim"] = str(obj.get("confirmed_subclaim") or "").strip()[:200]
+        extra_meta["remaining_subclaim"] = str(obj.get("remaining_subclaim") or "").strip()[:200]
 
         verdict = obj.get("verdict")
         if agent_type == "verifier":
@@ -646,7 +655,7 @@ async def verify_hypothesis_item(
     token_sink: Callable[[dict[str, int]], None],
     rejected_clues: Optional[list[dict[str, Any]]] = None,
     cancel_event: Optional[asyncio.Event] = None,
-) -> tuple[HypothesisItem, dict[str, str], dict[str, list[str]], Optional[dict[str, Any]]]:
+) -> tuple[HypothesisItem, dict[str, str], dict[str, list[str]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """用深度 `verifier` 子代理核验单条猜测（仍不计入 subagent_runs、不占 SubagentLimit 并发配额）。"""
     new_attempts = hypothesis.attempts + 1
     task_id = f"hyp_{hypothesis.id}_a{new_attempts}"
@@ -692,13 +701,35 @@ async def verify_hypothesis_item(
     evidence_note = (res.summary or "").strip()[:240]
     has_source_error = bool(res.source_errors) or res.status == "timed_out"
 
+    confirmed_sub = str(extra.get("confirmed_subclaim") or "").strip()
+    remaining_sub = str(extra.get("remaining_subclaim") or "").strip()
+    deferred_child: Optional[dict[str, Any]] = None
+    updated_claim = hypothesis.claim
+
     if verdict == "supported" and citations.has_valid_citations(out_cids):
-        status: Literal["pending", "verified", "discarded", "stale"] = "verified"
+        status: Literal["pending", "verified", "discarded", "stale", "deferred"] = "verified"
         citations.mark_verified(out_cids)
         rewrite_queries = []
     elif verdict == "rejected" and conflict_confirmed and citations.has_valid_citations(out_cids):
         status = "discarded"
         citations.mark_verified(out_cids)
+        rewrite_queries = []
+    elif verdict == "insufficient" and confirmed_sub and remaining_sub and citations.has_valid_citations(out_cids):
+        # 部分证实落口：已证实原子事实直接锁袋为 verified，未证实剩余部分拆出暂放（deferred），后续遇线索可唤起
+        status = "verified"
+        updated_claim = confirmed_sub
+        citations.mark_verified(out_cids)
+        evidence_note = (f"已落口证实：{confirmed_sub}（剩余部分已拆出暂放待唤起）").strip()[:240]
+        deferred_child = {
+            "parent_id": hypothesis.id,
+            "claim": remaining_sub,
+            "mapped_constraint": hypothesis.mapped_constraint,
+            "suggested_query": rewrite_queries[0] if rewrite_queries else remaining_sub,
+            "status": "deferred",
+            "rewrite_queries": rewrite_queries,
+            "evidence": f"拆自 {hypothesis.id} 未证实部分，遇新线索可唤起重验",
+            "citation_ids": [],
+        }
         rewrite_queries = []
     else:
         status = "pending"
@@ -728,6 +759,7 @@ async def verify_hypothesis_item(
 
     updated = hypothesis.model_copy(
         update={
+            "claim": updated_claim,
             "status": status,
             "attempts": new_attempts,
             "retry_priority": retry_priority,
@@ -741,17 +773,18 @@ async def verify_hypothesis_item(
         span_id=f"sub_{task_id}",
         parent_id="lead",
         agent=agent_label,
-        title=f"猜测核验(verifier) {updated.id} [{updated.status} · {new_attempts}/{updated.max_attempts}]：{updated.claim[:32]}",
+        title=f"猜测核验(verifier) {updated.id} [{updated.status}" + ("·部分落口" if deferred_child else "") + f" · {new_attempts}/{updated.max_attempts}]：{updated.claim[:30]}",
         status="ok" if status == "verified" else ("warn" if status == "pending" else ("err" if status == "discarded" else "muted")),
         elapsed_ms=res.elapsed_ms,
         data={
             **updated.model_dump(),
             "query": hint,
             "verifier_status": res.status,
+            "partial_split": bool(deferred_child),
             "counts_as_subagent": False,
             "conflict_confirmed": conflict_confirmed if status == "discarded" else False,
             "rejected_entry": rejected_entry,
             "source_errors": res.source_errors,
         },
     )
-    return updated, res.source_errors, res.aliases, rejected_entry
+    return updated, res.source_errors, res.aliases, rejected_entry, deferred_child

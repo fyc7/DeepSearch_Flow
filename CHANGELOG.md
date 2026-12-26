@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.6.1 (2026-12-26) — 复合猜测部分证实落口与 `deferred` 自动唤起
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **部分落口**（`schemas.py`、`subagents.py`、`graph.py`、`app.js`）：复合猜测中已有有效 `[C#]` 的 `confirmed_subclaim` 直接落口为 `verified`；未证实的 `remaining_subclaim` 拆出为 `deferred`（暂放待唤 ≠ 证伪），后续新证据/别名/候选命中 ≥2 个关键词时自动唤回 `pending` 优先重试。
+
+---
+
 ## v0.6.0 (2026-12-26) — 2+1 信息增益节拍、`verifier` 深度核验猜测与运行中实时约束进度条
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。

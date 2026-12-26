@@ -790,7 +790,7 @@ def build_flow_runtime(
             item = hyp_by_id.get(hid)
             if item is None:
                 return ("hyp_missing", tc_id, hid)
-            updated, errs, als, rej = await verify_hypothesis_item(
+            updated, errs, als, rej, def_child = await verify_hypothesis_item(
                 hypothesis=item,
                 query=q_hint,
                 question=state["question"],
@@ -810,7 +810,7 @@ def build_flow_runtime(
                 rejected_clues=rejected_clues,
                 cancel_event=cancel_event,
             )
-            return ("hyp", tc_id, updated, errs, als, rej)
+            return ("hyp", tc_id, updated, errs, als, rej, def_child)
 
         async def _spawn_task(idx: int, tc: dict[str, Any]):
             tc_id = str(tc.get("id") or f"task_{round_no}_{idx}")
@@ -867,7 +867,7 @@ def build_flow_runtime(
                         )
                     )
                 elif kind == "hyp":
-                    _, tc_id, updated, errs, als, rej = item
+                    _, tc_id, updated, errs, als, rej, def_child = item
                     metrics["hypothesis_checks"] += 1
                     if errs:
                         metrics["source_error_events"] += len(errs)
@@ -882,11 +882,28 @@ def build_flow_runtime(
                         if h.get("id") == updated.id:
                             hypotheses[idx_h] = updated.model_dump()
                             break
+                    split_note = ""
+                    if def_child is not None:
+                        child_id = f"H{len(hypotheses) + 1}"
+                        child_item = HypothesisItem(id=child_id, **def_child)
+                        hypotheses.append(child_item.model_dump())
+                        split_note = child_id
+                        emitter.emit(
+                            "hypothesis_split",
+                            parent_id=span_id,
+                            agent="system",
+                            title=f"部分落口 {updated.id} ✓ → 剩余部分暂放为 {child_id} [deferred]",
+                            status="muted",
+                            data={"parent_id": updated.id, "child": child_item.model_dump()},
+                        )
+                    payload_out = updated.model_dump()
+                    if split_note:
+                        payload_out["deferred_child_id"] = split_note
                     new_tool_msgs.append(
                         ToolMessage(
                             tool_call_id=tc_id,
                             name="verify_hypothesis",
-                            content=updated.model_dump_json(ensure_ascii=False),
+                            content=json.dumps(payload_out, ensure_ascii=False),
                         )
                     )
                 elif kind == "task":
@@ -917,6 +934,32 @@ def build_flow_runtime(
                         )
                     )
 
+        brief_dict["hypotheses"] = hypotheses
+        # 自动唤起机制：本轮若有新线索/候选命中了 deferred（暂放）猜测中的关键词，则唤醒回 pending（优先重试）
+        new_blob = " ".join(
+            [str(r.get("summary") or "") for r in sub_results[-3:]]
+            + [c for r in sub_results[-3:] for c in (r.get("candidates") or [])]
+            + [v for vals in known_aliases.values() for v in vals]
+        ).lower()
+        if new_blob.strip():
+            for h in hypotheses:
+                if h.get("status") != "deferred":
+                    continue
+                tokens_h = [
+                    tok for tok in re.findall(r"[a-zA-Z0-9]{3,}|[\u4e00-\u9fff]{2,}", str(h.get("claim") or ""))
+                ]
+                hits = [t for t in set(tokens_h) if t.lower() in new_blob]
+                if len(hits) >= 2:
+                    h["status"] = "pending"
+                    h["retry_priority"] = True
+                    emitter.emit(
+                        "hypothesis_awoken",
+                        parent_id=span_id,
+                        agent="system",
+                        title=f"唤起暂放猜测 {h['id']}（命中新线索: {', '.join(hits[:3])}）",
+                        status="ok",
+                        data={"hypothesis_id": h["id"], "hits": hits[:5]},
+                    )
         brief_dict["hypotheses"] = hypotheses
         messages.extend(new_tool_msgs)
         out: dict[str, Any] = {

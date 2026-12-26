@@ -261,6 +261,11 @@ async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
             return self
 
         async def ainvoke(self, messages):
+            text = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            if "搜索结果重排过滤器" in text:
+                return AIMessage(content='[{"index":1,"score":9.5,"reason":"权威"}]')
+            if "严谨的事实提取专家" in text:
+                return AIMessage(content='{"relevant":true,"bullets":["Arpad Elo 为国际象棋创建 Elo"],"aliases":[],"quotes":["Arpad Elo created the Elo rating system for chess."]}')
             if any(getattr(m, "type", "") == "tool" for m in messages):
                 return AIMessage(
                     content='{"verdict":"rejected","conflict_confirmed":false,"summary":"某款游戏里没查到","candidates":[],"aliases":{},"citation_ids":[],"rewrite_queries":["腾讯 格斗手游 角色 重炮","Valorant 译名 重炮"]}'
@@ -285,24 +290,76 @@ async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
     brief = ResearchBrief(hard_constraints=["H"])
     h = HypothesisItem(id="H9", claim="待核猜测", max_attempts=3)
 
-    h1, _, _, rej1 = await verify_hypothesis_item(
+    h1, _, _, rej1, def1 = await verify_hypothesis_item(
         hypothesis=h, query="q1", question="Q", brief=brief, snapshot_summary="", known_aliases={},
         cfg=cfg, flash_llm=_NoProofRejectFlash(), searcher=searcher, fetcher=_FakeFetcher(), skills=skills,
         citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
     )
-    assert h1.status == "pending" and h1.attempts == 1 and rej1 is None
+    assert h1.status == "pending" and h1.attempts == 1 and rej1 is None and def1 is None
     assert len(h1.rewrite_queries) == 2
 
-    h2, _, _, rej2 = await verify_hypothesis_item(
+    h2, _, _, rej2, def2 = await verify_hypothesis_item(
         hypothesis=h1, query="q2", question="Q", brief=brief, snapshot_summary="", known_aliases={},
         cfg=cfg, flash_llm=_NoProofRejectFlash(), searcher=searcher, fetcher=_FakeFetcher(), skills=skills,
         citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
     )
-    assert h2.status == "pending" and h2.attempts == 2 and rej2 is None
+    assert h2.status == "pending" and h2.attempts == 2 and rej2 is None and def2 is None
 
-    h3, _, _, rej3 = await verify_hypothesis_item(
+    h3, _, _, rej3, def3 = await verify_hypothesis_item(
         hypothesis=h2, query="q3", question="Q", brief=brief, snapshot_summary="", known_aliases={},
         cfg=cfg, flash_llm=_NoProofRejectFlash(), searcher=searcher, fetcher=_FakeFetcher(), skills=skills,
         citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
     )
-    assert h3.status == "stale" and h3.attempts == 3 and rej3 is None
+    assert h3.status == "stale" and h3.attempts == 3 and rej3 is None and def3 is None
+
+
+async def test_partial_commit_splits_deferred_child(tmp_path: Path):
+    """验证：复合猜测部分证实时，已证实前半段落口为 verified，未证实后半段拆出为 deferred 暂放。"""
+    class _PartialFlash:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            text = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            if "搜索结果重排过滤器" in text:
+                return AIMessage(content='[{"index":1,"score":9.5,"reason":"权威"}]')
+            if "严谨的事实提取专家" in text:
+                return AIMessage(content='{"relevant":true,"bullets":["Arpad Elo 为国际象棋创建 Elo"],"aliases":[],"quotes":["Arpad Elo created the Elo rating system for chess."]}')
+            if any(getattr(m, "type", "") == "tool" for m in messages):
+                return AIMessage(
+                    content=(
+                        '{"verdict":"insufficient","conflict_confirmed":false,'
+                        '"confirmed_subclaim":"Arpad Elo 为国际象棋创建 Elo 评分系统",'
+                        '"remaining_subclaim":"Riot Games 英雄联盟使用 Elo 评分系统",'
+                        '"summary":"前半句已实证，后半句缺证","candidates":[],"aliases":{},'
+                        '"citation_ids":["C1"],"rewrite_queries":["Riot League of Legends Elo matchmaking"]}'
+                    )
+                )
+            return AIMessage(content="", tool_calls=[{"id": "w1", "name": "web_search", "args": {"query": "Arpad Elo"}}])
+
+    ws = RunWorkspace(tmp_path / "runs", "partial_test")
+    em = TraceEmitter(ws.trace_path, "partial_test")
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    searcher = MultiSourceSearcher(
+        [_FakeSearcher([SearchResult(title="Elo", url="https://example.com/elo", snippet="Arpad Elo chess", source="fake")])]
+    )
+    cits = CitationRegistry()
+    budget = BudgetGuard(cfg.guardrails)
+    skills = SkillRegistry(cfg.skills_dir)
+    h = HypothesisItem(id="H1", claim="Arpad Elo 设计 Elo 且被 Riot 用于英雄联盟")
+
+    updated, _, _, rej, child = await verify_hypothesis_item(
+        hypothesis=h, query="Arpad Elo", question="Q", brief=ResearchBrief(hard_constraints=["C"]),
+        snapshot_summary="", known_aliases={}, cfg=cfg, flash_llm=_PartialFlash(),
+        searcher=searcher, fetcher=_FakeFetcher(), skills=skills, citations=cits,
+        workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
+    )
+    assert updated.status == "verified" and "Arpad Elo" in updated.claim
+    assert rej is None
+    assert child is not None and child["status"] == "deferred" and "Riot Games" in child["claim"]

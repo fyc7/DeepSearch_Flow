@@ -55,6 +55,7 @@ function statusBadge(status) {
     verified: ["b-ok", "已核实"],
     discarded: ["b-err", "确凿证伪"],
     pending: ["b-warn", "待重验"],
+    deferred: ["b-muted", "暂放待唤"],
     stale: ["b-muted", "搁置"],
   };
   const [cls, label] = map[status] || ["b-muted", status || "—"];
@@ -287,7 +288,7 @@ function renderRunHeader() {
   const hypHtml = activeHyps.length
     ? `<div class="checklist-strip">${activeHyps.map((h) => {
         const cls = h.status === "verified" ? "ok" : h.status === "discarded" ? "no" : "";
-        const icon = h.status === "verified" ? "✓" : h.status === "discarded" ? "✗" : h.status === "stale" ? "⏸" : (h.retry_priority ? "↻" : "·");
+        const icon = h.status === "verified" ? "✓" : h.status === "discarded" ? "✗" : h.status === "stale" ? "⏸" : h.status === "deferred" ? "◷" : (h.retry_priority ? "↻" : "·");
         const att = h.attempts ? ` ${h.attempts}/${h.max_attempts || 3}` : "";
         const cid = (h.citation_ids || []).length && h.status === "verified" ? ` [${esc(h.citation_ids[0])}]` : "";
         const tip = [h.evidence || h.claim, (h.rewrite_queries || []).length ? `改写建议: ${h.rewrite_queries.join(" / ")}` : ""].filter(Boolean).join(" | ");
@@ -414,6 +415,8 @@ function buildTimelineNodes(events) {
       "lead_turn",
       "hypothesis_verified",
       "hypothesis_added",
+      "hypothesis_split",
+      "hypothesis_awoken",
       "rejected_clue_added",
       "middleware_block",
       "middleware_summarize",
@@ -442,6 +445,10 @@ function buildTimelineNodes(events) {
         const rw = (d.rewrite_queries || []).length ? ` ｜ 改写建议: ${d.rewrite_queries.join(" / ")}` : "";
         const prio = d.retry_priority ? " [优先重试]" : "";
         subline = `${d.evidence || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""}${prio}${rw}`;
+      } else if (t === "hypothesis_split") {
+        subline = `剩余未证实部分「${(d.child?.claim || "").slice(0, 48)}」已暂放，遇新线索自动唤起`;
+      } else if (t === "hypothesis_awoken") {
+        subline = `新线索命中：${(d.hits || []).join("、")}，已重新激活为 pending`;
       } else if (t === "rejected_clue_added") {
         subline = `确凿反证 ${(d.citation_ids || []).join(",")}：${(d.reason || "").slice(0, 70)}`;
       } else if (t === "hypothesis_added") {
