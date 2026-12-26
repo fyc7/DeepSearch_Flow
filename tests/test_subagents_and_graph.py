@@ -667,3 +667,64 @@ async def test_v073_shared_rubric_demote_stale_and_strict_align(tmp_path: Path):
     assert [e["data"]["aligned"] for e in align_evs] == [False, True]
     assert align_evs[0]["data"]["target_entity"] == "最终目标刊物"
     assert seen_mentor_align_prompts and "[C1]" in seen_mentor_align_prompts[0]
+
+
+async def test_parallel_tools_respect_last_budget_slot(tmp_path: Path):
+    model = ModelSpec(model="fake", api_key="offline", base_url="http://x")
+    cfg = FlowConfig(lead_model=model, flash_model=model, runs_dir=tmp_path / "runs",
+                     skills_dir=Path(__file__).resolve().parents[1] / "skills")
+    summary = await execute_run(
+        cfg=cfg, question="游戏名是什么？", question_id="mock", ground_truth="", run_id="last_slot",
+        lead_llm=_FakeBoundLead(), flash_llm=_FakeFlash(), mentor_llm=_FakeMentorOk(),
+        max_total_tool_calls=1, max_total_steps=36,
+        searcher=MultiSourceSearcher([_FakeSearcher([
+            SearchResult(title="T", url="https://example.com/1", snippet="s", source="fake")])]),
+        fetcher=_FakeFetcher(),
+    )
+    assert summary.total_tool_calls == 1 and summary.status == "budget_exhausted"
+    start = load_trace_events(RunWorkspace(cfg.runs_dir, "last_slot").trace_path)[0]["data"]
+    assert start["max_total_tool_calls"] == 1 and start["max_total_steps"] == 36
+    assert start["app_version"] == summary.app_version
+
+
+async def test_mentor_unresolved_issue_survives_rounds_and_blocks_invalid_final_review(tmp_path: Path):
+    """真实主图 + 离线模型。终审缺席、口头放行都不得绕过历史证据缺口。"""
+    class Mentor:
+        def __init__(self):
+            self.finals = []
+
+        async def ainvoke(self, messages):
+            prompt = messages[0].content
+            if "独立终审老师" not in prompt:
+                if "先核对同名" not in prompt:
+                    return AIMessage(content='{"on_track":"on_track","reason":"继续","open_issues":["先核对同名"]}')
+                return AIMessage(content='{"on_track":"on_track","reason":"本轮未提及旧问题"}')
+            self.finals.append(prompt)
+            if len(self.finals) == 1:
+                return AIMessage(content="{}")
+            if len(self.finals) == 2:
+                return AIMessage(content='{"aligned":true,"issues":[],"reason":"口头同意"}')
+            return AIMessage(content='{"aligned":true,"issues":[],"reason":"已补证","target_entity":"游戏名",'
+                                     '"resolved_issues":[{"issue":"先核对同名","reason":"原文列出同名","citation_ids":["C1"]}]}')
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        guardrails=GuardrailConfig(max_subagent_concurrency=3, subagent_timeout_s=0.4, max_total_steps=12),
+        runs_dir=tmp_path / "runs", skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    mentor = Mentor()
+    summary = await execute_run(
+        cfg=cfg, question="游戏名是什么？", question_id="mock", ground_truth="星桥纪", run_id="review_issues",
+        lead_llm=_FakeBoundLead(), flash_llm=_FakeFlash(), mentor_llm=mentor,
+        searcher=MultiSourceSearcher([_FakeSearcher([
+            SearchResult(title="T", url="https://example.com/1", snippet="s", source="fake")])]),
+        fetcher=_FakeFetcher(),
+    )
+    assert summary.chain_complete
+    final = [r for r in summary.mentor_reviews if r["phase"] == "final_align"]
+    assert [r["aligned"] for r in final] == [False, False, True]
+    assert final[0]["issues"] == ["终审未完成"] and "先核对同名" in final[1]["issues"]
+    assert final[2]["resolved_issues"][0]["citation_ids"] == ["C1"]
+    assert all("先核对同名" in p and "本轮未提及旧问题" not in p for p in mentor.finals)

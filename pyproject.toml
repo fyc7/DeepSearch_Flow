@@ -1,6 +1,6 @@
 [project]
 name = "deepsearch-flow"
-version = "0.1.0"
+version = "0.7.4"
 description = "Slimmed-down DeerFlow 2.2 x DeepSearch multi-hop web research framework with LangGraph, onion middlewares, progressive skills, and a 3-pane Trace UI."
 requires-python = ">=3.11"
 dependencies = [

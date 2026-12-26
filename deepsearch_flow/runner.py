@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import re
+import subprocess
 import threading
 import time
 import uuid
@@ -13,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .config import FlowConfig, build_chat_llm
+from .config import FlowConfig, PROJECT_ROOT, build_chat_llm
 from .evaluator import classify_failure, judge_semantic_match, load_validation_set, normalized_answer_match, quasi_exact_match
 from .events import TraceEmitter, utc_now_iso
 from .graph import build_flow_runtime, restore_state_from_checkpoint
@@ -28,6 +30,287 @@ from .workspace import RunWorkspace
 def _new_run_id(prefix: str) -> str:
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return f"{stamp}_{prefix}_{uuid.uuid4().hex[:6]}"
+
+
+_VER_CACHE: dict[str, Any] = {"ts": 0.0, "timeline": [], "latest": "dev"}
+_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+
+
+def _parse_iso_dt(raw: str) -> Optional[datetime]:
+    txt = str(raw or "").strip()
+    if not txt:
+        return None
+    try:
+        dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
+        return dt
+    except ValueError:
+        return None
+
+
+def _version_sort_key(ver: str) -> tuple[int, int, int, str]:
+    m = _SEMVER_RE.match(str(ver or "").strip())
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)), ver)
+    return (-1, -1, -1, str(ver or ""))
+
+
+def load_version_timeline(*, force_refresh: bool = False) -> list[tuple[datetime, str]]:
+    """读取 Git 标签创建时间轴（升序），带 10s TTL 缓存，无 Git 环境时安全降级为空。"""
+    now = time.monotonic()
+    if not force_refresh and _VER_CACHE["ts"] and (now - _VER_CACHE["ts"] < 10.0):
+        return list(_VER_CACHE["timeline"])
+    timeline: list[tuple[datetime, str]] = []
+    try:
+        proc = subprocess.run(
+            ["git", "tag", "--sort=creatordate", "--format=%(creatordate:iso-strict)|%(refname:short)"],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=3,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if "|" not in line:
+                    continue
+                ts_raw, tag = line.split("|", 1)
+                dt = _parse_iso_dt(ts_raw)
+                tag = tag.strip()
+                if dt is not None and tag:
+                    timeline.append((dt, tag))
+            timeline.sort(key=lambda pair: (pair[0], _version_sort_key(pair[1])))
+    except Exception:
+        timeline = []
+    latest = max((t for _, t in timeline), key=_version_sort_key) if timeline else "dev"
+    _VER_CACHE["ts"] = now
+    _VER_CACHE["timeline"] = timeline
+    _VER_CACHE["latest"] = latest
+    return list(timeline)
+
+
+def resolve_app_version() -> str:
+    """获取当前运行所属的最新版本号（Git 标签优先）。"""
+    load_version_timeline()
+    return str(_VER_CACHE.get("latest") or "dev")
+
+
+def infer_run_version(
+    created_at: str,
+    explicit_version: str = "",
+    timeline: Optional[list[tuple[datetime, str]]] = None,
+) -> str:
+    """优先采用 meta.json 已记录的版本号；历史旧记录按 created_at 映射到当时的 Git 标签。"""
+    exp = str(explicit_version or "").strip()
+    if exp:
+        return exp
+    tl = load_version_timeline() if timeline is None else timeline
+    if not tl:
+        return "untagged"
+    dt = _parse_iso_dt(created_at)
+    if dt is None:
+        return "untagged"
+    matched = ""
+    for tag_dt, tag in tl:
+        if tag_dt <= dt:
+            matched = tag
+        else:
+            break
+    # 早于首个标签的开发试跑归入首个发布版本
+    return matched or tl[0][1]
+
+
+_TAG_REF_RE = re.compile(r"tag:\s*([^,)]+)")
+_COMMIT_PREFIX_RE = re.compile(r"^(feat|fix|chore|refactor|docs|test|perf)(?:\([^)]*\))?:\s*", re.IGNORECASE)
+_COMMIT_VER_RE = re.compile(r"^v?\d+\.\d+\.\d+\s*")
+_GRAPH_CACHE: dict[str, Any] = {"ts": 0.0, "nodes": [], "edges": []}
+
+
+def _clean_commit_subject(subject: str, tag: str) -> tuple[str, str]:
+    txt = str(subject or "").strip()
+    kind = "other"
+    m = _COMMIT_PREFIX_RE.match(txt)
+    if m:
+        kind = m.group(1).lower()
+        txt = txt[m.end():].strip()
+    if tag and txt.lower().startswith(tag.lower()):
+        txt = txt[len(tag):].strip(" :-·")
+    else:
+        txt = _COMMIT_VER_RE.sub("", txt).strip(" :-·")
+    return kind, txt or subject
+
+
+def _load_git_tag_graph(*, force_refresh: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """从 Git 提交图提取真实版本节点与父子演化边（支持分叉与合并）。"""
+    now = time.monotonic()
+    if not force_refresh and _GRAPH_CACHE["ts"] and (now - _GRAPH_CACHE["ts"] < 10.0):
+        return list(_GRAPH_CACHE["nodes"]), list(_GRAPH_CACHE["edges"])
+    nodes: list[dict[str, Any]] = []
+    edges: list[dict[str, str]] = []
+    try:
+        proc = subprocess.run(
+            ["git", "log", "--all", "--format=%H|%P|%h|%aI|%D|%s"],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=5,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(proc.stderr)
+        commits: dict[str, dict[str, Any]] = {}
+        tag_to_sha: dict[str, str] = {}
+        sha_to_tags: dict[str, list[str]] = {}
+        for line in proc.stdout.splitlines():
+            parts = line.split("|", 5)
+            if len(parts) < 6:
+                continue
+            sha, parents_raw, short_sha, iso_dt, refs, subject = parts
+            parents = [p.strip() for p in parents_raw.split() if p.strip()]
+            commits[sha] = {
+                "sha": sha,
+                "short_sha": short_sha.strip(),
+                "parents": parents,
+                "date": iso_dt.strip(),
+                "subject": subject.strip(),
+            }
+            tags = [t.strip() for t in _TAG_REF_RE.findall(refs) if t.strip()]
+            if tags:
+                tags.sort(key=_version_sort_key, reverse=True)
+                sha_to_tags[sha] = tags
+                tag_to_sha[tags[0]] = sha
+
+        # 对每个主标签沿父提交链向上追溯最近的已打标祖先，得到真实版本边
+        node_map: dict[str, dict[str, Any]] = {}
+        for tag, sha in tag_to_sha.items():
+            c = commits[sha]
+            ancestor_tags: list[str] = []
+            seen: set[str] = set()
+            stack = list(c["parents"])
+            while stack:
+                p_sha = stack.pop(0)
+                if p_sha in seen or p_sha not in commits:
+                    continue
+                seen.add(p_sha)
+                if p_sha in sha_to_tags:
+                    anc = sha_to_tags[p_sha][0]
+                    if anc != tag and anc not in ancestor_tags:
+                        ancestor_tags.append(anc)
+                    continue
+                stack.extend(commits[p_sha]["parents"])
+            kind, title = _clean_commit_subject(c["subject"], tag)
+            node_map[tag] = {
+                "version": tag,
+                "all_tags": sha_to_tags[sha],
+                "sha": c["sha"],
+                "short_sha": c["short_sha"],
+                "date": c["date"],
+                "kind": kind,
+                "title": title,
+                "raw_subject": c["subject"],
+                "parents": ancestor_tags,
+                "children": [],
+            }
+            for anc in ancestor_tags:
+                edges.append({"from": anc, "to": tag})
+
+        for e in edges:
+            if e["from"] in node_map and e["to"] not in node_map[e["from"]]["children"]:
+                node_map[e["from"]]["children"].append(e["to"])
+
+        nodes = sorted(
+            node_map.values(),
+            key=lambda n: (_version_sort_key(n["version"]), n["date"]),
+            reverse=True,
+        )
+        # 边去重并保持确定顺序
+        dedup_edges: list[dict[str, str]] = []
+        edge_seen: set[tuple[str, str]] = set()
+        for e in edges:
+            key = (e["from"], e["to"])
+            if key not in edge_seen and e["from"] in node_map and e["to"] in node_map:
+                edge_seen.add(key)
+                dedup_edges.append(e)
+        edges = dedup_edges
+    except Exception:
+        nodes, edges = [], []
+
+    _GRAPH_CACHE["ts"] = now
+    _GRAPH_CACHE["nodes"] = nodes
+    _GRAPH_CACHE["edges"] = edges
+    return list(nodes), list(edges)
+
+
+def load_version_lineage(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """合并 Git 版本拓扑与真实运行统计、跨版本续跑血缘。"""
+    base_nodes, base_edges = _load_git_tag_graph()
+    runs_by_ver: dict[str, list[dict[str, Any]]] = {}
+    run_ver_map: dict[str, str] = {}
+    for r in runs:
+        ver = str(r.get("app_version") or "untagged").strip() or "untagged"
+        runs_by_ver.setdefault(ver, []).append(r)
+        if r.get("run_id"):
+            run_ver_map[str(r["run_id"])] = ver
+
+    resume_edges: list[dict[str, str]] = []
+    for r in runs:
+        pid = str(r.get("parent_run_id") or "").strip()
+        if not pid:
+            continue
+        resume_edges.append(
+            {
+                "child_run_id": str(r.get("run_id") or ""),
+                "child_qid": str(r.get("question_id") or "custom"),
+                "child_version": str(r.get("app_version") or "untagged"),
+                "parent_run_id": pid,
+                "parent_version": run_ver_map.get(pid, "unknown"),
+                "step": str(r.get("resumed_from_step") or ""),
+            }
+        )
+
+    out_nodes: list[dict[str, Any]] = []
+    for n in base_nodes:
+        ver = n["version"]
+        items = runs_by_ver.get(ver, [])
+        passed = sum(1 for r in items if r.get("exact_match") is True or r.get("semantic_match") is True)
+        budget_cnt = sum(1 for r in items if r.get("status") == "budget_exhausted")
+        running_cnt = sum(1 for r in items if r.get("status") == "running")
+        resumed_in = [e for e in resume_edges if e["child_version"] == ver]
+        out_nodes.append(
+            {
+                **n,
+                "run_count": len(items),
+                "passed": passed,
+                "budget_exhausted": budget_cnt,
+                "running": running_cnt,
+                "resumed_in_count": len(resumed_in),
+                "resumed_from_versions": sorted({e["parent_version"] for e in resumed_in if e["parent_version"] not in ("unknown", ver)}),
+                "runs_brief": [
+                    {
+                        "run_id": r.get("run_id"),
+                        "question_id": r.get("question_id") or "custom",
+                        "status": r.get("status"),
+                        "exact_match": r.get("exact_match"),
+                        "semantic_match": r.get("semantic_match"),
+                        "chain_complete": r.get("chain_complete"),
+                        "elapsed_ms": r.get("elapsed_ms") or 0,
+                        "parent_run_id": r.get("parent_run_id") or "",
+                        "resumed_from_step": r.get("resumed_from_step") or "",
+                    }
+                    for r in items
+                ],
+            }
+        )
+
+    return {
+        "latest_version": out_nodes[0]["version"] if out_nodes else resolve_app_version(),
+        "total_versions": len(out_nodes),
+        "total_runs": len(runs),
+        "nodes": out_nodes,
+        "edges": base_edges,
+        "resume_edges": resume_edges,
+    }
 
 
 async def execute_run(
@@ -66,8 +349,14 @@ async def execute_run(
         created_at=utc_now_iso(),
         parent_run_id=parent_run_id,
         resumed_from_step=resume_checkpoint_step,
+        app_version=resolve_app_version(),
     )
     ws.save_meta(summary)
+    guardrails_eff = dataclasses.replace(
+        cfg.guardrails,
+        max_total_steps=max(1, int(max_total_steps)) if max_total_steps is not None else cfg.guardrails.max_total_steps,
+        max_total_tool_calls=max(1, int(max_total_tool_calls)) if max_total_tool_calls is not None else cfg.guardrails.max_total_tool_calls,
+    )
     emitter.emit(
         "run_start",
         span_id="run",
@@ -81,18 +370,15 @@ async def execute_run(
             "resumed_from_step": resume_checkpoint_step,
             "lead_model": cfg.lead_model.model,
             "flash_model": cfg.flash_model.model,
+            "app_version": summary.app_version,
+            "max_total_tool_calls": guardrails_eff.max_total_tool_calls,
+            "max_total_steps": guardrails_eff.max_total_steps,
+            "max_total_seconds": guardrails_eff.max_total_seconds,
         },
     )
 
     from .middlewares import BudgetGuard
 
-    guardrails_eff = cfg.guardrails
-    if max_total_steps is not None or max_total_tool_calls is not None:
-        guardrails_eff = dataclasses.replace(
-            cfg.guardrails,
-            max_total_steps=max(1, int(max_total_steps)) if max_total_steps is not None else cfg.guardrails.max_total_steps,
-            max_total_tool_calls=max(1, int(max_total_tool_calls)) if max_total_tool_calls is not None else cfg.guardrails.max_total_tool_calls,
-        )
     run_cfg = dataclasses.replace(cfg, guardrails=guardrails_eff)
 
     t0 = time.perf_counter()
@@ -240,11 +526,13 @@ class BatchManager:
         if not self.cfg.runs_dir.exists():
             return []
         rows: list[dict[str, Any]] = []
+        timeline = load_version_timeline()
         for meta_path in sorted(self.cfg.runs_dir.glob("*/meta.json"), key=lambda p: p.stat().st_mtime, reverse=True):
             try:
                 summary = RunSummary.model_validate_json(meta_path.read_text(encoding="utf-8"))
                 ws = RunWorkspace(self.cfg.runs_dir, summary.run_id)
                 row = summary.model_dump()
+                row["app_version"] = infer_run_version(summary.created_at, summary.app_version, timeline=timeline)
                 row["checkpoints"] = ws.list_checkpoints()
                 rows.append(row)
             except Exception:

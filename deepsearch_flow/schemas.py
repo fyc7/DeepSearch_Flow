@@ -78,6 +78,10 @@ class HypothesisItem(BaseModel):
     id: str  # 例如 "H1"
     claim: str
     parent_id: str = ""
+    depends_on: list[str] = Field(default_factory=list)  # 结论实际依赖的前提，区别于拆分来源 parent_id
+    review_required: bool = False  # 上游有变，等待关联复核
+    needs_relevance_check: bool = False  # 事实成立，与本题的关联仍待核对
+    proposed_by: Literal["lead", "mentor"] = "lead"
     mapped_constraint: str = ""
     suggested_query: str = ""
     confidence: int = 3       # 1~5 把握度
@@ -174,5 +178,6 @@ class RunSummary(BaseModel):
     finished_at: str = ""
     parent_run_id: str = ""
     resumed_from_step: str = ""
+    app_version: str = ""
     error: str = ""
     extra: dict[str, Any] = Field(default_factory=dict)

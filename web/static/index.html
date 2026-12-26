@@ -47,13 +47,16 @@
       <div class="pane-tabs">
         <button class="tab-btn active" data-left-tab="runs">运行历史</button>
         <button class="tab-btn" data-left-tab="matrix">11 题对照</button>
+        <button class="tab-btn" data-left-tab="lineage">血缘图</button>
       </div>
       <div class="pane-body" id="left-runs-view"></div>
       <div class="pane-body hidden" id="left-matrix-view"></div>
+      <div class="pane-body hidden" id="left-lineage-view"></div>
     </aside>
 
-    <!-- 中栏：结论概览 + 层级执行树 & 时间轴瀑布图 -->
+    <!-- 中栏：结论概览 + 层级执行树 & 时间轴瀑布图（可一键切换为版本血缘图） -->
     <section class="pane pane-center">
+      <div class="lineage-panel hidden" id="lineage-panel"></div>
       <div class="run-header" id="run-header">
         <div class="empty-hero">
           <h2>选择一个运行记录，或点击右上角启动新测试</h2>

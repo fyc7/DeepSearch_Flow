@@ -30,6 +30,8 @@ from langgraph.graph import END, START, StateGraph
 
 from .config import FlowConfig, extract_token_usage
 from .events import TraceEmitter
+from .ledger import _clamp_rubric, apply_ledger_ops, dependencies, next_id, rubric_score, valid_refs
+from .mentor import SHARED_RUBRIC_RULES, previous_watch, review_round, update_issues
 from .middlewares import (
     BudgetGuard,
     enforce_subagent_limit,
@@ -67,13 +69,6 @@ class FlowState(TypedDict, total=False):
     mentor_last_status: str
 
 
-SHARED_RUBRIC_RULES = """统一选猜与方向决策标尺（Shared Rubric · 几何平均得分 = (confidence × scope_reduction × verifiability)^(1/3)）：
-- `mapped_constraint` / `anchor_constraint`：锚定哪条尚未证实、最具区分度的只读硬约束；
-- `confidence`（1~5）：把握度——有没有原文线索或强依据（绝不凭空瞎猜）；
-- `scope_reduction`（1~5）：消元力——验证这一次能排除多大范围（候选最小/最易枚举端优先）；
-- `verifiability`（1~5）：可验证性——有没有明确可搜锚点（年份、专名、否定反查词）；
-- 正交与原子性：每次只推进 **1 个最小原子事实**，且与已选/已降级/已排除方向尽量不重合。"""
-
 BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把原题拆成两部分，**严禁把自己的猜测混进硬约束里**：
 
 1. `hard_constraints`：**只读铁律**，必须忠实保留原题字面表述，绝不私自窄化或替换成某个特例名词。
@@ -100,6 +95,9 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 
 核心工作原则（**2 + 1 信息增益节拍**）：
 1. **始终忠实于 `hard_constraints`（只读铁律）**：`hypotheses` 只是**待验猜测**。在变成 `verified` 之前，严禁当成下游前提。
+   新猜测用 depends_on 列出结论依赖的已核实前提 ID。仅用于发现线索或拆分的来源不算前提。
+   needs_relevance_check=true 的事实不得用于本题推理，须先补齐关联证据。老师补猜和你的猜测同等排序，不强制派发。
+   历史工具消息与当前账本冲突时，以最新账本为准。
 2. **每轮「最多 2 条渐进式原子猜测（轻量快查 `verify_hypothesis`）+ 1 条盲区探索（`explorer`）」**：
    - **猜想必须渐进式且高消元**：每条 `add_hypothesis` 只推进 **1 个最小原子事实**（例如先验“作品 A 的作者是甲”，绝不把“作者 + 所属机构 + 获奖年份 + 后续影响”全塞进同一句！），并按与外侧老师**同一把 3 维标尺**填写 `confidence / scope_reduction / verifiability`（1~5）与 `score_reason`：
      - 先梳理当前已知信息，优先挑几何平均分最高（`把握 × 消元 × 可验证`）且互不重合的最多 2 条待验猜测，调用 `verify_hypothesis(hypothesis_id, query="")`（**前 2 次轻量快查，无源报错仍未决时第 3 次自动升档为深度 `verifier`；不计入 `subagent` 并发上限；单轮代码上限 2 条**）；
@@ -121,7 +119,7 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 === 只读硬约束（hard_constraints）===
 {constraints_json}
 
-=== 待验猜测表（hypotheses：仅 verified 可作事实前提；pending 可用 rewrite_queries 重试）===
+=== 待验猜测表（仅 verified 且与本题相关的事实可作前提；pending 可用 rewrite_queries 重试）===
 {hypotheses_json}
 
 === 已证伪死胡同清单（rejected_clues：均已确凿冲突，禁止重复搜索）===
@@ -136,50 +134,16 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 === 已登记引用索引 ===
 {citation_index}{mentor_block}"""
 
-MENTOR_WATCH_PROMPT = """你是站在系统外侧、冷静客观的**独立旁观老师（Mentor）**。你不亲自搜索网页，也不与执行者共享试错对话历史；你只依据下面这份干净的状态板做高维监控与动态账本修订。
-
-原题：{question}
-只读硬约束清单：
-{constraints_json}
-
-当前动态账本（待验 / 已确认 / 已搁置）：
-{hypotheses_json}
-
-已排除死胡同清单（rejected_clues）：
-{rejected_json}
-
-阶段压缩摘要：
-{summary_text}
-
-最近一轮工具/预算状态：第 {round_no} 轮，工具 {tool_calls}/{max_tools}
-最近登记引用（含标题与短引句）：
-{recent_citations}
-
-你的 3 项职责：
-1. **全局状态判断（`on_track`）**：
-   - `"on_track"`：正在稳步推进未证实硬约束，有正常探索空间；
-   - `"drifting"`：明显偏离原题主旨、陷入无关方向或错把弱证据当主链；
-   - `"stalled"`：原地打转，连续搜相似方向但无实质新增实证；
-   - `"ready_to_finish"`：全部核心硬约束基本已有直接原文支撑，可以准备收口。
-2. **用与执行者「完全相同的决策标尺」给出下一轮高分切入点（`recommended_next`）**：
-   因为你握有更全的历史失败、降级与死胡同信息，请按同一把尺子评估并给出最多 1～2 条结构化建议方向（没有需调整时可输出 `[]`）：
-""" + SHARED_RUBRIC_RULES + """
-   每条格式：`{{"claim": "单一最小原子方向", "anchor_constraint": "对应硬约束", "suggested_query": "具体检索词", "confidence": 4, "scope_reduction": 4, "verifiability": 5, "score_reason": "结合已有失败/排除史为何优于原路线"}}`；同时在 `guidance` 里用一句话浓缩方向建议。
-3. **动态证据账本修订（`ledger_ops`，没有就输出 `[]`）**，严禁拍脑袋乱改，每项必须严格符合：
-   - `{{"op": "merge", "target_ids": ["H1","H2"], "new_claim": "合并后简洁陈述", "reason": "为何合并"}}`（仅合并已 confirmed/verified 且实体一致的碎片）
-   - `{{"op": "demote", "target_id": "H1", "reason": "怀疑推理跳步/主体错位/漏查否定条件的具体原因"}}`（把可疑伪确认退回待复核）
-   - `{{"op": "replace", "target_id": "H1", "new_claim": "更准确的新陈述", "citation_ids": ["C2"], "reason": "新原文更直接推翻旧表述"}}`（**必须附真实 `citation_ids`**）
-   - `{{"op": "rehabilitate", "pattern": "死胡同片段原词", "citation_ids": ["C3"], "reason": "新证据推翻了早先的误杀"}}`（**必须附真实 `citation_ids`**）
-
-严格只输出 JSON（不要 markdown 代码块）：
-{{"on_track": "on_track", "reason": "简短全局判断（≤100字）", "guidance": "", "recommended_next": [], "ledger_ops": []}}"""
-
 MENTOR_ALIGN_PROMPT = """你是站在系统外侧的**独立终审老师**。请在不参考执行者试错辩解的情况下，冷静审查下面这份「待交卷答案」是否**真正回答了原题**、是否存在“伪确认”或推理跳步。
 
 原题：{question}
 期望答案格式：{answer_format}
 只读硬约束清单：
 {constraints_json}
+
+待独立核对的证据缺口：{open_issues}
+如原文可以解答缺口，在 resolved_issues 数组逐项写 {{"issue":"原缺口原文","citation_ids":["C1"],"reason":"对应原文如何解决"}}。
+仍有疑问则列入 issues。仅按本次提交的引用审查，不沿用任何上轮判断。
 
 待交卷答案：{final_answer}
 待交卷推理：{rationale}
@@ -196,14 +160,14 @@ MENTOR_ALIGN_PROMPT = """你是站在系统外侧的**独立终审老师**。请
 4. **否定/排除条件检查**：若原题包含“不与/排除/非/除……外”等限定，提交证据是否真实核查了排除条件，而不是把“没提到”当成“不存在”？
 
 严格只输出 JSON（不要 markdown 代码块）：
-{{"target_entity": "原题最终提问代词精确回指的实体说明", "aligned": true, "reason": "简短结论（≤120字）", "issues": [], "guidance": ""}}"""
+{{"target_entity": "原题最终提问代词精确回指的实体说明", "aligned": true, "reason": "简短结论（≤120字）", "issues": [], "resolved_issues": [], "guidance": ""}}"""
 
 FINALIZE_PROMPT = """当前搜索已收口（可能因预算熔断）。请严格基于已有真实证据给出总结，**严禁猜测编造或强行把不匹配的实体/约束凑成因果关系**！
 
 问题：{question}
 答案格式：{answer_format}
 原题硬约束清单：{constraints_json}
-猜测核验状态：{hypotheses_json}
+猜测核验状态（仅 verified 且 needs_relevance_check=false 可作本题前提）：{hypotheses_json}
 阶段摘要：{summary_text}
 子代理结果汇总：{subagent_summary}
 可用引用清单：
@@ -315,8 +279,8 @@ def validate_evidence_chain(
     elif len(normalized) < max(1, min_constraints):
         issues.append(f"constraint_checklist 条数不足（当前 {len(normalized)}，至少需覆盖 {min_constraints} 条硬约束）")
 
-    if not citations.has_valid_citations(citation_ids):
-        issues.append("顶层 citation_ids 中缺少已登记的有效引用")
+    if not valid_refs(citations, citation_ids):
+        issues.append("顶层 citation_ids 为空或含未登记、无原文的引用")
 
     return (len(issues) == 0), issues, normalized
 
@@ -336,6 +300,7 @@ def _build_live_checklist(
                 h
                 for h in hypotheses
                 if h.get("status") == "verified"
+                and not h.get("needs_relevance_check")
                 and h.get("citation_ids")
                 and (
                     (h.get("mapped_constraint") or "").strip() == hc.strip()
@@ -357,25 +322,6 @@ def _build_live_checklist(
         else:
             out.append({"constraint": hc, "status": "unverified", "evidence": "核验中 / 待闭环", "citation_id": ""})
     return out
-
-
-def _clamp_rubric(val: Any, default: int = 3) -> int:
-    try:
-        n = int(round(float(val)))
-    except Exception:
-        return default
-    return max(1, min(5, n))
-
-
-def rubric_score(h: dict[str, Any] | HypothesisItem) -> float:
-    """统一 3 维标尺几何平均分：(confidence × scope_reduction × verifiability)^(1/3)。"""
-    if isinstance(h, HypothesisItem):
-        c, s, v = h.confidence, h.scope_reduction, h.verifiability
-    else:
-        c = _clamp_rubric(h.get("confidence"), 3)
-        s = _clamp_rubric(h.get("scope_reduction"), 3)
-        v = _clamp_rubric(h.get("verifiability"), 3)
-    return round((max(1, c) * max(1, s) * max(1, v)) ** (1.0 / 3.0), 2)
 
 
 def _build_referenced_citations_text(
@@ -408,143 +354,10 @@ def _build_referenced_citations_text(
         if cu not in wanted:
             wanted.append(cu)
     lines = [
-        f"[{by_id[k].id}] {'✓' if by_id[k].verified else '·'} {by_id[k].title} | {by_id[k].quote[:200]}"
+        f"[{by_id[k].id}] {'✓' if by_id[k].verified else '·'} {by_id[k].title} | {by_id[k].quote}"
         for k in wanted
     ]
     return "\n".join(lines) or "（无引用）"
-
-
-def apply_ledger_ops(
-    *,
-    ops: list[dict[str, Any]],
-    hypotheses: list[dict[str, Any]],
-    rejected_clues: list[dict[str, Any]],
-    citations: CitationRegistry,
-    round_no: int,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """受控执行动态证据账本的 4 类修订（merge / demote / replace / rehabilitate），无凭证严禁推翻或平反。"""
-    applied: list[dict[str, Any]] = []
-    if not ops:
-        return hypotheses, rejected_clues, applied
-
-    for raw in ops[:6]:
-        if not isinstance(raw, dict):
-            continue
-        op = str(raw.get("op") or "").strip().lower()
-        reason = str(raw.get("reason") or "").strip()[:200]
-        cids = [str(c).strip().upper() for c in (raw.get("citation_ids") or []) if str(c).strip()]
-
-        if op == "merge":
-            tids = [str(x).strip() for x in (raw.get("target_ids") or []) if str(x).strip()]
-            new_claim = str(raw.get("new_claim") or "").strip()[:260]
-            if len(tids) < 2 or not new_claim:
-                continue
-            targets = [h for h in hypotheses if h.get("id") in tids and h.get("status") == "verified"]
-            if len(targets) < 2:
-                continue
-            union_cids: list[str] = []
-            for h in targets:
-                for c in (h.get("citation_ids") or []):
-                    cu = str(c).strip().upper()
-                    if cu and cu not in union_cids:
-                        union_cids.append(cu)
-            keep_id = targets[0]["id"]
-            drop_ids = {h["id"] for h in targets[1:]}
-            targets[0]["claim"] = new_claim
-            targets[0]["citation_ids"] = union_cids
-            targets[0]["evidence"] = f"已合并 {', '.join(h['id'] for h in targets)}：{reason or new_claim}"[:240]
-            hypotheses = [h for h in hypotheses if h.get("id") not in drop_ids]
-            applied.append(
-                {
-                    "round": round_no,
-                    "op": "merge",
-                    "target_ids": [h["id"] for h in targets],
-                    "kept_id": keep_id,
-                    "new_claim": new_claim,
-                    "citation_ids": union_cids,
-                    "reason": reason,
-                }
-            )
-
-        elif op == "demote":
-            tid = str(raw.get("target_id") or "").strip()
-            target = next((h for h in hypotheses if h.get("id") == tid and h.get("status") == "verified"), None)
-            if target is None or not reason:
-                continue
-            old_claim = str(target.get("claim") or "")
-            dc = int(target.get("demote_count") or 0) + 1
-            target["demote_count"] = dc
-            if dc >= 2:
-                target["status"] = "stale"
-                target["retry_priority"] = False
-                target["evidence"] = f"[老师第 {dc} 次标疑，自动搁置 stale 强制换候选] {reason}"[:240]
-            else:
-                target["status"] = "pending"
-                target["retry_priority"] = True
-                target["attempts"] = min(int(target.get("attempts") or 0), max(0, int(target.get("max_attempts") or 3) - 1))
-                target["evidence"] = f"[老师标疑退回待复核] {reason}"[:240]
-            applied.append(
-                {
-                    "round": round_no,
-                    "op": "demote",
-                    "target_id": tid,
-                    "demote_count": dc,
-                    "auto_stale": dc >= 2,
-                    "old_claim": old_claim,
-                    "citation_ids": list(target.get("citation_ids") or []),
-                    "reason": reason,
-                }
-            )
-
-        elif op == "replace":
-            tid = str(raw.get("target_id") or "").strip()
-            new_claim = str(raw.get("new_claim") or "").strip()[:260]
-            if not tid or not new_claim or not citations.has_valid_citations(cids):
-                continue
-            target = next((h for h in hypotheses if h.get("id") == tid), None)
-            if target is None:
-                continue
-            old_claim = str(target.get("claim") or "")
-            target["claim"] = new_claim
-            target["status"] = "verified"
-            target["citation_ids"] = list(dict.fromkeys(cids))
-            target["retry_priority"] = False
-            target["evidence"] = f"[老师凭新证替换] {reason or new_claim}"[:240]
-            citations.mark_verified(cids)
-            applied.append(
-                {
-                    "round": round_no,
-                    "op": "replace",
-                    "target_id": tid,
-                    "old_claim": old_claim,
-                    "new_claim": new_claim,
-                    "citation_ids": list(dict.fromkeys(cids)),
-                    "reason": reason,
-                }
-            )
-
-        elif op == "rehabilitate":
-            pat = str(raw.get("pattern") or "").strip()
-            if not pat or not citations.has_valid_citations(cids):
-                continue
-            idx = next(
-                (i for i, rc in enumerate(rejected_clues) if pat.lower() in str(rc.get("pattern") or "").lower() or str(rc.get("pattern") or "").lower() in pat.lower()),
-                None,
-            )
-            if idx is None:
-                continue
-            removed = rejected_clues.pop(idx)
-            applied.append(
-                {
-                    "round": round_no,
-                    "op": "rehabilitate",
-                    "pattern": str(removed.get("pattern") or pat),
-                    "citation_ids": list(dict.fromkeys(cids)),
-                    "reason": reason,
-                }
-            )
-
-    return hypotheses, rejected_clues, applied
 
 
 def _emit_progress_snapshot(
@@ -611,8 +424,9 @@ def add_hypothesis_schema_tool(
     scope_reduction: int = 3,
     verifiability: int = 3,
     score_reason: str = "",
+    depends_on: Optional[list[str]] = None,
 ) -> str:
-    """登记一条渐进式、单一原子事实的待验猜测（严禁打包多个约束！按 1~5 标尺填把握度/消元力/可验证性）。"""
+    """登记单一待验猜测，3 维打分各 1~5。depends_on 仅填确实依赖的已核实前提 ID。"""
     return ""
 
 
@@ -724,10 +538,12 @@ def build_flow_runtime(
         round_no: int,
         hypotheses: Optional[list[dict[str, Any]]] = None,
         extra_cids: Optional[list[str]] = None,
-    ) -> tuple[bool, list[str], str, str]:
+        open_issues: Optional[list[str]] = None,
+    ) -> tuple[bool, list[str], str, str, list[dict]]:
         tm = time.perf_counter()
         cit_text = _build_referenced_citations_text(citations, norm_checks, hypotheses=hypotheses, extra_cids=extra_cids)
         prompt = MENTOR_ALIGN_PROMPT.format(
+            open_issues=json.dumps(open_issues or [], ensure_ascii=False),
             question=question,
             answer_format=brief_dict.get("answer_format") or "短客观答案",
             constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2),
@@ -737,29 +553,34 @@ def build_flow_runtime(
             citations_text=cit_text,
         )
         try:
-            resp = await mentor_model.ainvoke([HumanMessage(content=prompt)])
-            _add_tokens(extract_token_usage(resp))
-            obj = _parse_json_dict(str(getattr(resp, "content", "") or ""))
-            if not isinstance(obj, dict):
-                raise ValueError("non-json mentor align output")
+            obj = await _ask_mentor(prompt)
+            if type(obj.get("aligned")) is not bool or not isinstance(obj.get("issues"), list):
+                raise ValueError("invalid mentor align output")
             target_entity = str(obj.get("target_entity") or "").strip()[:180]
             m_reason = str(obj.get("reason") or "").strip()[:200]
             m_issues = [str(x).strip() for x in (obj.get("issues") or []) if str(x).strip()][:5]
             m_guidance = str(obj.get("guidance") or "").strip()[:200]
             # 硬铁律：只要老师自己列出了未解决 issues，代码强制驳回，不准“嘴上挑刺手下放行”！
-            aligned = bool(obj.get("aligned", True)) and (len(m_issues) == 0)
+            submitted = {str(c).strip().upper() for c in extra_cids or []}
+            submitted.update(str(row.get("citation_id") or "").upper() for row in norm_checks)
+            _, resolved = update_issues(open_issues or [], obj, citations)
+            resolved = [r for r in resolved if set(r["citation_ids"]) <= submitted]
+            closed = {r["issue"] for r in resolved}
+            m_issues.extend(x for x in open_issues or [] if x not in closed and x not in m_issues)
+            aligned = obj["aligned"] and not m_issues and bool(final_answer.strip())
         except Exception as exc:
             emitter.emit(
                 "mentor_review",
                 span_id=f"mentor_align_r{round_no}",
                 parent_id="lead",
                 agent="mentor",
-                title=f"终审老师跳过（解析/调用异常: {type(exc).__name__}）",
+                title=f"终审未通过（解析/调用异常: {type(exc).__name__}）",
                 status="warn",
                 elapsed_ms=int((time.perf_counter() - tm) * 1000),
-                data={"phase": "final_align", "aligned": True, "reason": str(exc)[:160], "guidance": ""},
+                data={"phase": "final_align", "aligned": False, "round": round_no,
+                      "reason": type(exc).__name__, "issues": ["终审未完成"], "guidance": ""},
             )
-            return True, [], "", ""
+            return False, ["终审未完成"], "请重新提交证据链供终审。", "终审未完成", []
         emitter.emit(
             "mentor_review",
             span_id=f"mentor_align_r{round_no}",
@@ -775,145 +596,38 @@ def build_flow_runtime(
                 "aligned": aligned,
                 "reason": m_reason,
                 "issues": m_issues,
+                "resolved_issues": resolved,
                 "guidance": m_guidance,
             },
         )
-        return aligned, m_issues, m_guidance, m_reason
+        return aligned, m_issues, m_guidance, m_reason, resolved
 
-    async def _run_mentor_watch(
-        *,
-        question: str,
-        brief_dict: dict[str, Any],
-        hypotheses: list[dict[str, Any]],
-        rejected_clues: list[dict[str, Any]],
-        summary_text: str,
-        round_no: int,
-        prev_streak: int,
-    ) -> tuple[str, str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-        tm = time.perf_counter()
-        recent_cits = "\n".join(
-            f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:40]} | {c.quote[:140]}"
-            for c in citations.all_records()[-16:]
-        ) or "（暂无新引用）"
-        prompt = MENTOR_WATCH_PROMPT.format(
-            question=question,
-            constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2),
-            hypotheses_json=json.dumps(hypotheses, ensure_ascii=False, indent=2),
-            rejected_json=json.dumps(rejected_clues, ensure_ascii=False, indent=2),
-            summary_text=summary_text or "（暂无）",
-            round_no=round_no,
-            tool_calls=budget.tool_calls,
-            max_tools=cfg.guardrails.max_total_tool_calls,
-            recent_citations=recent_cits,
-        )
-        try:
-            resp = await mentor_model.ainvoke([HumanMessage(content=prompt)])
-            _add_tokens(extract_token_usage(resp))
-            obj = _parse_json_dict(str(getattr(resp, "content", "") or ""))
-            if not isinstance(obj, dict):
-                raise ValueError("non-json mentor watch output")
-        except Exception as exc:
-            rec = {
-                "round": round_no,
-                "phase": "watch",
-                "on_track": "on_track",
-                "streak": 0,
-                "intervened": False,
-                "reason": f"旁观解析跳过: {type(exc).__name__}",
-                "guidance": "",
-                "applied_ops": [],
-            }
-            return "on_track", "", 0, hypotheses, rejected_clues, [], rec
+    async def _ask_mentor(prompt: str) -> dict:
+        _check_cancel()
+        resp = await asyncio.wait_for(mentor_model.ainvoke([HumanMessage(content=prompt)]),
+                                      timeout=budget.remaining_seconds())
+        _add_tokens(extract_token_usage(resp))
+        return _parse_json_dict(str(getattr(resp, "content", "") or "")) or {}
 
-        raw_status = str(obj.get("on_track") or "on_track").strip().lower()
-        on_track = raw_status if raw_status in ("on_track", "drifting", "stalled", "ready_to_finish") else "on_track"
-        m_reason = str(obj.get("reason") or "").strip()[:200]
-        raw_guidance = str(obj.get("guidance") or "").strip()[:220]
-        raw_ops = obj.get("ledger_ops") or []
-        rec_next: list[dict[str, Any]] = []
-        for rn in (obj.get("recommended_next") or [])[:2]:
-            if not isinstance(rn, dict) or not str(rn.get("claim") or "").strip():
-                continue
-            item_rn = {
-                "claim": str(rn.get("claim") or "").strip()[:200],
-                "anchor_constraint": str(rn.get("anchor_constraint") or "").strip()[:120],
-                "suggested_query": str(rn.get("suggested_query") or "").strip()[:140],
-                "confidence": _clamp_rubric(rn.get("confidence"), 3),
-                "scope_reduction": _clamp_rubric(rn.get("scope_reduction"), 3),
-                "verifiability": _clamp_rubric(rn.get("verifiability"), 3),
-                "score_reason": str(rn.get("score_reason") or "").strip()[:140],
-            }
-            item_rn["rubric_score"] = rubric_score(item_rn)
-            rec_next.append(item_rn)
-        rec_next.sort(key=lambda x: -x["rubric_score"])
-
-        hypotheses, rejected_clues, applied = apply_ledger_ops(
-            ops=raw_ops if isinstance(raw_ops, list) else [],
-            hypotheses=hypotheses,
-            rejected_clues=rejected_clues,
-            citations=citations,
-            round_no=round_no,
-        )
-        for op_rec in applied:
-            op_map = {"merge": "合并简化", "demote": "标疑降级", "replace": "替换修正", "rehabilitate": "平反解封"}
-            tgt = op_rec.get("target_id") or "+".join(op_rec.get("target_ids") or []) or op_rec.get("pattern") or ""
-            emitter.emit(
-                "ledger_revised",
-                span_id=f"rev_r{round_no}_{op_rec['op']}_{abs(hash(tgt)) % 9999}",
-                parent_id=f"mentor_r{round_no}",
-                agent="mentor",
-                title=f"账本修订 · {op_map.get(op_rec['op'], op_rec['op'])} {tgt}",
-                status="warn" if op_rec["op"] in ("demote", "replace") else "ok",
-                data=op_rec,
-            )
-
-        # 留足探索空间：只在连续 2 轮偏离/停滞（streak >= 2）时才真正向 Lead 注入同标尺指导
-        new_streak = (prev_streak + 1) if on_track in ("drifting", "stalled") else 0
-        intervened = new_streak >= 2
-        if intervened:
-            rn_lines = [
-                f"  - [★{r['rubric_score']}] {r['claim']}（查询：{r['suggested_query'] or '按锚点拟定'}；理由：{r['score_reason']}）"
-                for r in rec_next
-            ]
-            effective_guidance = (raw_guidance + ("\n同标尺推荐高分原子方向：\n" + "\n".join(rn_lines) if rn_lines else "")).strip()
-        else:
-            effective_guidance = ""
-        if on_track == "on_track":
-            title_lbl = f"老师旁观 R{round_no} · 在轨 ✓"
-            ev_status = "ok"
-        elif on_track == "ready_to_finish":
-            title_lbl = f"老师旁观 R{round_no} · 可准备收口 ✓"
-            ev_status = "ok"
-        elif intervened:
-            title_lbl = f"老师旁观 R{round_no} · 介入纠偏 ({new_streak}/2) ⚠"
-            ev_status = "warn"
-        else:
-            title_lbl = f"老师旁观 R{round_no} · 观察中 ({new_streak}/2) 暂不干预"
-            ev_status = "muted"
-
-        rec = {
-            "round": round_no,
-            "phase": "watch",
-            "on_track": on_track,
-            "streak": new_streak,
-            "intervened": intervened,
-            "reason": m_reason,
-            "guidance": effective_guidance,
-            "observed_guidance": raw_guidance if not intervened else "",
-            "recommended_next": rec_next,
-            "applied_ops": applied,
-        }
-        emitter.emit(
-            "mentor_review",
-            span_id=f"mentor_r{round_no}",
-            parent_id="lead",
-            agent="mentor",
-            title=title_lbl + (f" · 修订{len(applied)}笔" if applied else ""),
-            status=ev_status,
-            elapsed_ms=int((time.perf_counter() - tm) * 1000),
-            data=rec,
-        )
-        return on_track, effective_guidance, new_streak, hypotheses, rejected_clues, applied, rec
+    def _emit_watch(rec: dict, start: float) -> None:
+        round_no = rec["round"]
+        span = f"mentor_r{round_no}"
+        labels = {"merge": "合并", "demote": "标疑降级", "replace": "凭证修正", "rehabilitate": "平反",
+                  "recheck": "关联复核", "propose": "补充待验猜测"}
+        for i, change in enumerate(rec["applied_ops"]):
+            op = change["op"]
+            tgt = change.get("target_id") or "+".join(change.get("target_ids", [])) or change.get("pattern")
+            emitter.emit("ledger_revised", span_id=f"rev_r{round_no}_{i}", parent_id=span, agent="mentor",
+                         title=f"账本修订 · {labels.get(op, op)} {tgt}",
+                         status="warn" if op in ("demote", "replace", "recheck") else "ok", data=change)
+        label = "轻审 + 深诊" if rec["diagnosed"] else "轻审"
+        action = "介入纠偏" if rec["intervened"] else "观察"
+        if rec["errors"]:
+            label += " · " + "，".join(rec["errors"])
+        emitter.emit("mentor_review", span_id=span, parent_id="lead", agent="mentor",
+                     title=f"老师 R{round_no} · {label} · {action} · {rec['reason'][:56]}",
+                     status="warn" if rec["intervened"] or rec["errors"] else "ok",
+                     elapsed_ms=int((time.perf_counter() - start) * 1000), data=rec)
 
     def _checkpoint(step_name: str, state: FlowState, next_node: str) -> None:
         payload = serialize_checkpoint_state(
@@ -1065,7 +779,10 @@ def build_flow_runtime(
         )
         cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
         mg = (state.get("mentor_guidance") or "").strip()
-        mentor_block = f"\n\n=== 外侧老师纠偏提醒（连续偏离触发）===\n{mg}\n请优先评估并回应上述方向建议（或用新证据说明为何坚持原方向）。" if mg else ""
+        mentor_block = f"\n\n=== 外侧老师纠偏提醒 ===\n{mg}\n请优先评估并回应上述方向建议（或用新证据说明为何坚持原方向）。" if mg else ""
+        last_review = previous_watch(state.get("mentor_reviews") or [])
+        if last_review.get("method_advice") and not last_review.get("intervened"):
+            mentor_block += "\n\n检索方法建议（不改变待验方向）\n" + last_review["method_advice"]
         sys_msg = SystemMessage(
             content=LEAD_SYSTEM.format(
                 max_conc=cfg.guardrails.max_subagent_concurrency,
@@ -1119,6 +836,8 @@ def build_flow_runtime(
 
         round_no = int(state.get("lead_round", 1))
         span_id = f"lead_r{round_no}"
+        started, tools_before, cits_before = time.perf_counter(), budget.tool_calls, len(citations.all_records())
+        source_errors: list[dict] = []
         # 只有 task() 受 SubagentLimit 并发数量限制；verify_hypothesis 不算 subagent 数量！
         limited = enforce_subagent_limit(
             tcs,
@@ -1152,7 +871,7 @@ def build_flow_runtime(
                 return
             pat = str(entry.get("pattern") or "").strip()
             cids_r = list(entry.get("citation_ids") or [])
-            if not pat or not citations.has_valid_citations(cids_r):
+            if not pat or not valid_refs(citations, cids_r):
                 return
             if any(str(x.get("pattern") or "").strip().lower() == pat.lower() for x in rejected_clues):
                 return
@@ -1177,12 +896,17 @@ def build_flow_runtime(
 
             elif name == "add_hypothesis":
                 claim = str(args.get("claim") or "").strip()
-                if not claim:
+                parents = dependencies(args.get("depends_on") if args.get("depends_on") is not None else [], hypotheses)
+                if parents is None:
+                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps(
+                        {"added": False, "reason": "depends_on 必须指向已核实且与本题相关的前提"}, ensure_ascii=False)))
+                elif not claim:
                     new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"added": False, "reason": "claim 不能为空"}, ensure_ascii=False)))
                 else:
-                    hid = f"H{len(hypotheses) + 1}"
+                    hid = next_id(hypotheses, revision_log)
                     item = HypothesisItem(
                         id=hid,
+                        depends_on=parents,
                         claim=claim,
                         mapped_constraint=str(args.get("mapped_constraint") or "").strip(),
                         suggested_query=str(args.get("suggested_query") or "").strip(),
@@ -1234,8 +958,10 @@ def build_flow_runtime(
                 )
                 has_budget, _ = budget.check()
                 # P0 过关后，再由外侧独立老师做“答问对齐 + 伪确认/否定条件”硬终审
+                if is_complete and not has_budget:
+                    is_complete = False  # 必须走收口终审，未审不能标记为完整
                 if is_complete and has_budget:
-                    aligned, m_issues, m_guidance, m_reason = await _run_mentor_align(
+                    aligned, m_issues, m_guidance, m_reason, resolved = await _run_mentor_align(
                         question=state["question"],
                         brief_dict=brief_dict,
                         final_answer=cand_answer,
@@ -1244,9 +970,11 @@ def build_flow_runtime(
                         round_no=round_no,
                         hypotheses=hypotheses,
                         extra_cids=cand_cids,
+                        open_issues=previous_watch(mentor_reviews).get("open_issues"),
                     )
                     mentor_reviews.append(
-                        {"round": round_no, "phase": "final_align", "aligned": aligned, "reason": m_reason, "issues": m_issues, "guidance": m_guidance}
+                        {"round": round_no, "phase": "final_align", "aligned": aligned, "reason": m_reason,
+                         "issues": m_issues, "guidance": m_guidance, "resolved_issues": resolved}
                     )
                     if not aligned:
                         is_complete = False
@@ -1354,6 +1082,8 @@ def build_flow_runtime(
             item = hyp_by_id.get(hid)
             if item is None:
                 return ("hyp_missing", tc_id, hid)
+            if budget.tool_calls >= cfg.guardrails.max_total_tool_calls:
+                return ("budget_blocked", tc_id, "verify_hypothesis")
             updated, errs, als, rej, def_child = await verify_hypothesis_item(
                 hypothesis=item,
                 query=q_hint,
@@ -1385,6 +1115,8 @@ def build_flow_runtime(
             cmode = args.get("context_mode")
             if cmode not in ("isolated", "snapshot"):
                 cmode = "isolated"
+            if budget.tool_calls >= cfg.guardrails.max_total_tool_calls:
+                return ("budget_blocked", tc_id, "task")
             budget.consume_tools(1)
             res, _extra = await run_subagent(
                 task_id=f"r{round_no}_s{idx}_{atype[:3]}",
@@ -1419,9 +1151,13 @@ def build_flow_runtime(
             outcomes = await asyncio.gather(*coros, return_exceptions=True)
             for item in outcomes:
                 if isinstance(item, Exception):
+                    source_errors.append({"error": type(item).__name__})
                     continue
                 kind = item[0]
-                if kind == "hyp_missing":
+                if kind == "budget_blocked":
+                    _, tc_id, name = item
+                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content='{"error":"tool_budget_exhausted"}'))
+                elif kind == "hyp_missing":
                     _, tc_id, hid = item
                     new_tool_msgs.append(
                         ToolMessage(
@@ -1434,6 +1170,7 @@ def build_flow_runtime(
                     _, tc_id, updated, errs, als, rej, def_child = item
                     metrics["hypothesis_checks"] += 1
                     if errs:
+                        source_errors.append({"id": updated.id, "errors": errs})
                         metrics["source_error_events"] += len(errs)
                     if rej:
                         _record_rejected(rej)
@@ -1444,11 +1181,13 @@ def build_flow_runtime(
                                 dst.append(v)
                     for idx_h, h in enumerate(hypotheses):
                         if h.get("id") == updated.id:
+                            if updated.status in ("discarded", "verified"):
+                                updated.review_required = False
                             hypotheses[idx_h] = updated.model_dump()
                             break
                     split_note = ""
                     if def_child is not None:
-                        child_id = f"H{len(hypotheses) + 1}"
+                        child_id = next_id(hypotheses, revision_log)
                         child_item = HypothesisItem(id=child_id, **def_child)
                         hypotheses.append(child_item.model_dump())
                         split_note = child_id
@@ -1474,6 +1213,7 @@ def build_flow_runtime(
                     _, tc_id, res = item
                     metrics["subagent_runs"] += 1
                     if res.source_errors:
+                        source_errors.append({"id": res.task_id, "errors": res.source_errors})
                         metrics["source_error_events"] += len(res.source_errors)
                     if res.agent_type == "verifier" and res.verdict == "rejected" and citations.has_valid_citations(res.citation_ids):
                         _record_rejected(
@@ -1525,27 +1265,33 @@ def build_flow_runtime(
                         data={"hypothesis_id": h["id"], "hits": hits[:5]},
                     )
         brief_dict["hypotheses"] = hypotheses
-        # 全程旁观老师：每轮 Lead 结束安静看一眼（上下文隔离），仅连续 2 轮偏离/停滞才注入方向干预
         if not done_flag:
-            (
-                mentor_last_status,
-                mentor_guidance,
-                mentor_drift_streak,
-                hypotheses,
-                rejected_clues,
-                applied_ops,
-                watch_rec,
-            ) = await _run_mentor_watch(
-                question=state["question"],
-                brief_dict=brief_dict,
-                hypotheses=hypotheses,
-                rejected_clues=rejected_clues,
-                summary_text=state.get("summary_text") or "",
-                round_no=round_no,
-                prev_streak=mentor_drift_streak,
-            )
+            review_start = time.perf_counter()
+            facts = {
+                "tool_calls": budget.tool_calls - tools_before,
+                "tools_total": budget.tool_calls, "tools_limit": cfg.guardrails.max_total_tool_calls,
+                "elapsed_ms": int((review_start - started) * 1000),
+                "new_citation_ids": [r.id for r in citations.all_records()[cits_before:]],
+                "source_errors": source_errors,
+                "queries": [str((tc.get("args") or {}).get("query") or (tc.get("args") or {}).get("instruction")
+                                or (tc.get("args") or {}).get("hypothesis_id") or "")[:200]
+                            for tc in tcs if tc.get("name") in ("verify_hypothesis", "task")],
+                "results": [{k: r.get(k) for k in ("status", "verdict", "citation_ids", "summary")}
+                            for r in sub_results[len(state.get("subagent_results") or []):]],
+            }
+            hypotheses, rejected_clues, watch_rec = await review_round(
+                ask=_ask_mentor, can_diagnose=lambda: budget.check()[0],
+                question=state["question"], constraints=brief_dict.get("hard_constraints") or [],
+                summary=state.get("summary_text") or "", previous_items=state.get("hypotheses") or [],
+                hypotheses=hypotheses, rejected_clues=rejected_clues, history=revision_log,
+                reviews=mentor_reviews, citations=citations, facts=facts, round_no=round_no,
+                prev_streak=mentor_drift_streak)
+            _emit_watch(watch_rec, review_start)
+            mentor_last_status = watch_rec["on_track"]
+            mentor_guidance = watch_rec["guidance"]
+            mentor_drift_streak = watch_rec["streak"]
             brief_dict["hypotheses"] = hypotheses
-            revision_log.extend(applied_ops)
+            revision_log.extend(watch_rec["applied_ops"])
             mentor_reviews.append(watch_rec)
         messages.extend(new_tool_msgs)
         out: dict[str, Any] = {
@@ -1641,8 +1387,11 @@ def build_flow_runtime(
             required_constraints=hard_constraints,
         )
         mentor_reviews_fin = list(state.get("mentor_reviews") or [])
-        if ans:
-            aligned, m_issues, m_guidance, m_reason = await _run_mentor_align(
+        if not ans:
+            is_complete = False
+            issues.append("未生成答案")
+        else:
+            aligned, m_issues, m_guidance, m_reason, resolved = await _run_mentor_align(
                 question=state["question"],
                 brief_dict=brief_dict,
                 final_answer=ans,
@@ -1651,9 +1400,11 @@ def build_flow_runtime(
                 round_no=int(state.get("lead_round", 0)),
                 hypotheses=state.get("hypotheses") or [],
                 extra_cids=cids,
+                open_issues=previous_watch(mentor_reviews_fin).get("open_issues"),
             )
             mentor_reviews_fin.append(
-                {"round": int(state.get("lead_round", 0)), "phase": "final_align", "aligned": aligned, "reason": m_reason, "issues": m_issues, "guidance": m_guidance}
+                {"round": int(state.get("lead_round", 0)), "phase": "final_align", "aligned": aligned, "reason": m_reason,
+                 "issues": m_issues, "guidance": m_guidance, "resolved_issues": resolved}
             )
             if not aligned:
                 is_complete = False

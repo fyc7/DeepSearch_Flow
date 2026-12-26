@@ -9,6 +9,16 @@ const state = {
   leftTab: "runs",
   rightTab: "detail",
   sse: null,
+  expandedVersions: new Set(),
+  expandedFamilies: new Set(),
+  versionsInitialized: false,
+  lastLatestVersion: "",
+  lineage: null,
+  lineageSelectedVer: "",
+  lineageExpandedFamilies: new Set(),
+  lineageInitFamilies: false,
+  lineageOnlyWithRuns: false,
+  showLineage: false,
   pinReviewOk: false,
   pinReviewNo: false,
   pinReviewMid: false,
@@ -130,6 +140,68 @@ async function loadOverview() {
   renderLeftMatrix();
 }
 
+function parseVersionKey(ver) {
+  const m = String(ver || "").trim().match(/^v?(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return [-1, -1, -1, String(ver || "")];
+  return [Number(m[1]), Number(m[2]), Number(m[3]), String(ver || "")];
+}
+
+function versionFamily(ver) {
+  const m = String(ver || "").trim().match(/^v?(\d+)\.(\d+)(?:\.\d+)?$/);
+  if (m) return `v${m[1]}.${m[2]}`;
+  return String(ver || "").trim() || "untagged";
+}
+
+function parseFamilyKey(fam) {
+  const m = String(fam || "").trim().match(/^v?(\d+)\.(\d+)$/);
+  if (!m) return [-1, -1, String(fam || "")];
+  return [Number(m[1]), Number(m[2]), String(fam || "")];
+}
+
+function cmpVersionDesc(a, b) {
+  const ka = parseVersionKey(a);
+  const kb = parseVersionKey(b);
+  for (let i = 0; i < 3; i++) {
+    if (kb[i] !== ka[i]) return kb[i] - ka[i];
+  }
+  return kb[3].localeCompare(ka[3]);
+}
+
+function cmpFamilyDesc(a, b) {
+  const ka = parseFamilyKey(a);
+  const kb = parseFamilyKey(b);
+  for (let i = 0; i < 2; i++) {
+    if (kb[i] !== ka[i]) return kb[i] - ka[i];
+  }
+  return kb[2].localeCompare(ka[2]);
+}
+
+function renderRunCardHtml(r) {
+  const em = r.exact_match === true ? `<span class="badge b-ok">EM ✓</span>`
+    : r.semantic_match === true ? `<span class="badge b-ok">语义 ✓</span>`
+    : r.exact_match === false ? `<span class="badge b-err">EM ✗</span>` : "";
+  const chain = r.chain_complete === true ? `<span class="badge b-ok">链完整</span>`
+    : r.chain_complete === false ? `<span class="badge b-warn">断链</span>` : "";
+  const resumeTag = r.parent_run_id ? `<span class="badge b-muted">续跑</span>` : "";
+  const active = r.run_id === state.selectedRunId ? "active" : "";
+  return `
+    <div class="run-card ${active}" data-run-id="${esc(r.run_id)}">
+      <div class="run-card-top">
+        <span class="run-card-id">${esc(r.question_id || "custom")} ${resumeTag}</span>
+        <span>${em} ${chain} ${statusBadge(r.status)}</span>
+      </div>
+      <div class="run-card-q">${esc(r.question)}</div>
+      <div class="run-card-meta">
+        <span>${fmtMs(r.elapsed_ms)}</span>
+        <span>${fmtTok(r.tokens?.total_tokens)} tok</span>
+        <span>${r.subagent_runs || 0} sub</span>
+        ${r.hypothesis_checks ? `<span>${r.hypothesis_checks} hyp</span>` : ""}
+        ${r.source_error_events ? `<span style="color:var(--warn)">⚠${r.source_error_events}</span>` : ""}
+      </div>
+    </div>
+  `;
+}
+
 function renderLeftRuns() {
   const el = $("left-runs-view");
   const runs = state.overview?.runs || [];
@@ -137,32 +209,111 @@ function renderLeftRuns() {
     el.innerHTML = `<div class="inspector-body muted-empty">暂无运行记录。点右上角“运行 / 重跑”即可开始。</div>`;
     return;
   }
-  el.innerHTML = runs
-    .map((r) => {
-      const em = r.exact_match === true ? `<span class="badge b-ok">EM ✓</span>`
-        : r.exact_match === false ? `<span class="badge b-err">EM ✗</span>` : "";
-      const chain = r.chain_complete === true ? `<span class="badge b-ok">链完整</span>`
-        : r.chain_complete === false ? `<span class="badge b-warn">断链</span>` : "";
-      const resumeTag = r.parent_run_id ? `<span class="badge b-muted">续跑</span>` : "";
-      const active = r.run_id === state.selectedRunId ? "active" : "";
+
+  // 两级分层：第一层按 v0.x 主系列（如 v0.7 / v0.6 / v0.5），第二层按具体小版本（如 v0.7.3 / v0.7.2）
+  const famMap = new Map();
+  for (const r of runs) {
+    const ver = (r.app_version || "").trim() || "untagged";
+    const fam = versionFamily(ver);
+    if (!famMap.has(fam)) famMap.set(fam, new Map());
+    const verMap = famMap.get(fam);
+    if (!verMap.has(ver)) verMap.set(ver, []);
+    verMap.get(ver).push(r);
+  }
+  const families = [...famMap.keys()].sort(cmpFamilyDesc);
+  const latestFam = families[0] || "";
+  const latestVer = latestFam ? [...famMap.get(latestFam).keys()].sort(cmpVersionDesc)[0] || "" : "";
+
+  // 默认只打开最新 v0.x 及其最新小版本 v0.x.y；之后保留用户手动展开/折叠状态
+  if (!state.versionsInitialized && latestFam) {
+    state.expandedFamilies = new Set([latestFam]);
+    state.expandedVersions = new Set(latestVer ? [latestVer] : []);
+    state.lastLatestVersion = latestVer;
+    state.versionsInitialized = true;
+  } else if (latestVer && state.lastLatestVersion && latestVer !== state.lastLatestVersion && cmpVersionDesc(latestVer, state.lastLatestVersion) < 0) {
+    state.expandedFamilies.add(latestFam);
+    state.expandedVersions.add(latestVer);
+    state.lastLatestVersion = latestVer;
+  }
+
+  el.innerHTML = families
+    .map((fam) => {
+      const verMap = famMap.get(fam);
+      const vers = [...verMap.keys()].sort(cmpVersionDesc);
+      const allItems = vers.flatMap((v) => verMap.get(v) || []);
+      const famOpen = state.expandedFamilies.has(fam);
+      const isLatestFam = fam === latestFam;
+      const famRunning = allItems.some((r) => r.status === "running");
+      const famOk = allItems.filter((r) => r.exact_match === true || r.semantic_match === true).length;
+      const famBud = allItems.filter((r) => r.status === "budget_exhausted").length;
+      const famStats = [`${vers.length}版`, `${allItems.length}次`];
+      if (famOk) famStats.push(`✓${famOk}`);
+      if (famBud) famStats.push(`熔${famBud}`);
+
+      const innerHtml = famOpen
+        ? `<div class="fam-body">${vers
+            .map((ver) => {
+              const items = verMap.get(ver) || [];
+              const verOpen = state.expandedVersions.has(ver);
+              const isLatestVer = ver === latestVer;
+              const verRunning = items.some((r) => r.status === "running");
+              const okCnt = items.filter((r) => r.exact_match === true || r.semantic_match === true).length;
+              const budCnt = items.filter((r) => r.status === "budget_exhausted").length;
+              const statParts = [`${items.length}次`];
+              if (okCnt) statParts.push(`✓${okCnt}`);
+              if (budCnt) statParts.push(`熔${budCnt}`);
+              const cardsHtml = verOpen ? `<div class="ver-body">${items.map(renderRunCardHtml).join("")}</div>` : "";
+              return `
+                <div class="ver-group sub ${verOpen ? "open" : ""}" data-ver="${esc(ver)}">
+                  <button type="button" class="ver-header sub ${verOpen ? "open" : ""}" data-ver-toggle="${esc(ver)}" aria-expanded="${verOpen}">
+                    <span class="ver-left">
+                      <span class="ver-caret">${verOpen ? "▾" : "▸"}</span>
+                      <span class="ver-title">${esc(ver)}</span>
+                      ${isLatestVer ? `<span class="badge b-run">最新</span>` : ""}
+                      ${verRunning ? `<span class="ver-live-dot" title="运行中"></span>` : ""}
+                    </span>
+                    <span class="ver-stats">${esc(statParts.join(" · "))}</span>
+                  </button>
+                  ${cardsHtml}
+                </div>
+              `;
+            })
+            .join("")}</div>`
+        : "";
+
       return `
-        <div class="run-card ${active}" data-run-id="${esc(r.run_id)}">
-          <div class="run-card-top">
-            <span class="run-card-id">${esc(r.question_id || "custom")} ${resumeTag}</span>
-            <span>${em} ${chain} ${statusBadge(r.status)}</span>
-          </div>
-          <div class="run-card-q">${esc(r.question)}</div>
-          <div class="run-card-meta">
-            <span>${fmtMs(r.elapsed_ms)}</span>
-            <span>${fmtTok(r.tokens?.total_tokens)} tok</span>
-            <span>${r.subagent_runs || 0} sub</span>
-            ${r.hypothesis_checks ? `<span>${r.hypothesis_checks} hyp</span>` : ""}
-            ${r.source_error_events ? `<span style="color:var(--warn)">⚠${r.source_error_events}</span>` : ""}
-          </div>
+        <div class="fam-group ${famOpen ? "open" : ""}" data-fam="${esc(fam)}">
+          <button type="button" class="fam-header ${famOpen ? "open" : ""}" data-fam-toggle="${esc(fam)}" aria-expanded="${famOpen}">
+            <span class="ver-left">
+              <span class="ver-caret">${famOpen ? "▾" : "▸"}</span>
+              <span class="fam-title">${esc(fam)}</span>
+              ${isLatestFam ? `<span class="badge b-run">最新</span>` : ""}
+              ${famRunning ? `<span class="ver-live-dot" title="运行中"></span>` : ""}
+            </span>
+            <span class="ver-stats">${esc(famStats.join(" · "))}</span>
+          </button>
+          ${innerHtml}
         </div>
       `;
     })
     .join("");
+
+  el.querySelectorAll("[data-fam-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const f = btn.dataset.famToggle;
+      if (state.expandedFamilies.has(f)) state.expandedFamilies.delete(f);
+      else state.expandedFamilies.add(f);
+      renderLeftRuns();
+    });
+  });
+  el.querySelectorAll("[data-ver-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const v = btn.dataset.verToggle;
+      if (state.expandedVersions.has(v)) state.expandedVersions.delete(v);
+      else state.expandedVersions.add(v);
+      renderLeftRuns();
+    });
+  });
   el.querySelectorAll(".run-card").forEach((card) => {
     card.addEventListener("click", () => selectRun(card.dataset.runId));
   });
@@ -218,6 +369,11 @@ async function selectRun(runId) {
   if (state.sse) {
     state.sse.close();
     state.sse = null;
+  }
+  const hit = (state.overview?.runs || []).find((r) => r.run_id === runId);
+  if (hit && hit.app_version) {
+    state.expandedFamilies.add(versionFamily(hit.app_version));
+    state.expandedVersions.add(hit.app_version);
   }
   renderLeftRuns();
   const detail = await fetchJSON(`/api/runs/${encodeURIComponent(runId)}`);
@@ -1000,14 +1156,416 @@ async function pollUntilStarted(prevTopId = "") {
   }
 }
 
+function switchLeftTab(tab) {
+  state.leftTab = tab;
+  state.showLineage = tab === "lineage";
+  document.querySelectorAll("[data-left-tab]").forEach((b) => b.classList.toggle("active", b.dataset.leftTab === tab));
+  $("left-runs-view").classList.toggle("hidden", tab !== "runs");
+  $("left-matrix-view").classList.toggle("hidden", tab !== "matrix");
+  $("left-lineage-view").classList.toggle("hidden", tab !== "lineage");
+
+  const showLin = state.showLineage;
+  $("lineage-panel").classList.toggle("hidden", !showLin);
+  $("run-header").classList.toggle("hidden", showLin);
+  $("trace-list").classList.toggle("hidden", showLin);
+  if (showLin) {
+    $("trace-toolbar").classList.add("hidden");
+    loadAndRenderLineage();
+  } else {
+    $("trace-toolbar").classList.toggle("hidden", !state.detail);
+  }
+}
+
+async function loadAndRenderLineage() {
+  const lp = $("lineage-panel");
+  const ll = $("left-lineage-view");
+  if (!state.lineage) {
+    lp.innerHTML = `<div class="empty-hero"><h2>正在读取版本血缘图…</h2></div>`;
+  }
+  try {
+    const data = await fetchJSON("/api/lineage");
+    state.lineage = data;
+    if (!state.lineageSelectedVer && data.latest_version) {
+      state.lineageSelectedVer = data.latest_version;
+    }
+    renderLineageViews();
+  } catch (err) {
+    lp.innerHTML = `<div class="empty-hero"><h2>血缘图加载失败</h2><p>${esc(err.message)}</p></div>`;
+    ll.innerHTML = `<div class="inspector-body muted-empty">当前服务版本暂不支持 /api/lineage（重启后生效）。</div>`;
+  }
+}
+
+function kindBadge(kind) {
+  const map = {
+    feat: ["b-exp", "feat"],
+    fix: ["b-warn", "fix"],
+    chore: ["b-muted", "chore"],
+    refactor: ["b-ver", "refactor"],
+    perf: ["b-ok", "perf"],
+  };
+  const [cls, label] = map[kind] || ["b-muted", kind || "commit"];
+  return `<span class="badge ${cls}">${esc(label)}</span>`;
+}
+
+function fmtShortTime(iso) {
+  if (!iso) return "";
+  const m = String(iso).match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2})/);
+  return m ? `${m[2]}-${m[3]} ${m[4]}` : String(iso).slice(0, 16);
+}
+
+function renderLineageViews() {
+  const data = state.lineage;
+  const lp = $("lineage-panel");
+  const ll = $("left-lineage-view");
+  if (!data) return;
+
+  const allNodes = data.nodes || [];
+  const nodeByVer = new Map(allNodes.map((n) => [n.version, n]));
+  const baseVisible = state.lineageOnlyWithRuns ? allNodes.filter((n) => n.run_count > 0) : allNodes;
+
+  // 按 v0.x 系列分组（最新系列默认展开，旧系列默认折叠，点击系列行展开/折叠其小版本）
+  const famGroupsMap = new Map();
+  for (const n of baseVisible) {
+    const fam = versionFamily(n.version);
+    if (!famGroupsMap.has(fam)) famGroupsMap.set(fam, []);
+    famGroupsMap.get(fam).push(n);
+  }
+  const famOrder = [...famGroupsMap.keys()].sort(cmpFamilyDesc);
+  if (!state.lineageInitFamilies && famOrder.length) {
+    state.lineageExpandedFamilies = new Set([famOrder[0]]);
+    state.lineageInitFamilies = true;
+  }
+
+  // 构建混排渲染行：每个 v0.x 一条主干系列头，展开后紧跟它的 v0.x.y 子节点
+  const displayRows = [];
+  for (const fam of famOrder) {
+    const members = famGroupsMap.get(fam) || [];
+    const famOpen = state.lineageExpandedFamilies.has(fam);
+    displayRows.push({ type: "family", id: `fam:${fam}`, fam, members, famOpen });
+    if (famOpen) {
+      for (const n of members) {
+        displayRows.push({ type: "version", id: n.version, fam, node: n });
+      }
+    }
+  }
+
+  const visibleNodes = baseVisible;
+  const visibleSet = new Set(visibleNodes.map((n) => n.version));
+
+  // 当启用“仅看有运行记录的版本”时，压缩跳过中间空版本，保持祖先→后代连线不断裂
+  const visibleEdges = [];
+  if (!state.lineageOnlyWithRuns) {
+    for (const e of data.edges || []) {
+      if (visibleSet.has(e.from) && visibleSet.has(e.to)) visibleEdges.push(e);
+    }
+  } else {
+    const edgeSeen = new Set();
+    for (const n of visibleNodes) {
+      const seen = new Set();
+      const queue = [...(n.parents || [])];
+      while (queue.length) {
+        const p = queue.shift();
+        if (seen.has(p) || !nodeByVer.has(p)) continue;
+        seen.add(p);
+        if (visibleSet.has(p)) {
+          const k = `${p}->${n.version}`;
+          if (!edgeSeen.has(k)) {
+            edgeSeen.add(k);
+            visibleEdges.push({ from: p, to: n.version });
+          }
+        } else {
+          queue.push(...(nodeByVer.get(p).parents || []));
+        }
+      }
+    }
+  }
+
+  const selVer = visibleSet.has(state.lineageSelectedVer)
+    ? state.lineageSelectedVer
+    : (visibleNodes[0]?.version || "");
+  state.lineageSelectedVer = selVer;
+  const selNode = nodeByVer.get(selVer) || null;
+  const relEdges = new Set();
+  const relNodes = new Set(selVer ? [selVer] : []);
+  if (selVer) {
+    for (const e of visibleEdges) {
+      if (e.from === selVer || e.to === selVer) {
+        relEdges.add(`${e.from}->${e.to}`);
+        relNodes.add(e.from);
+        relNodes.add(e.to);
+      }
+    }
+  }
+
+  // 左栏：精简统计与 v0.x 系列导航
+  const crossResumes = (data.resume_edges || []).filter((e) => e.parent_version !== e.child_version && e.parent_version !== "unknown");
+  ll.innerHTML = `
+    <div class="matrix-summary">
+      <div class="kpi"><div class="kpi-val">${famOrder.length}</div><div class="kpi-lbl">v0.x 系列</div></div>
+      <div class="kpi"><div class="kpi-val">${data.total_versions || 0}</div><div class="kpi-lbl">小版本</div></div>
+      <div class="kpi"><div class="kpi-val">${data.total_runs || 0}</div><div class="kpi-lbl">累计运行</div></div>
+    </div>
+    <div class="lin-side-controls">
+      <label class="lin-toggle">
+        <input type="checkbox" id="chk-lin-only-runs" ${state.lineageOnlyWithRuns ? "checked" : ""} />
+        <span>仅看有运行记录的版本</span>
+      </label>
+      <div style="display:flex;gap:6px;margin-top:6px;">
+        <button type="button" class="btn btn-ghost" id="btn-lin-expand-all" style="flex:1;">${famOrder.every((f) => state.lineageExpandedFamilies.has(f)) ? "折叠旧系列" : "展开全部"}</button>
+        <button type="button" class="btn btn-ghost" id="btn-lin-back-left" style="flex:1;">← 返回历史</button>
+      </div>
+    </div>
+    <div class="lin-side-list">
+      ${famOrder
+        .map((fam) => {
+          const members = famGroupsMap.get(fam) || [];
+          const famRuns = members.reduce((acc, m) => acc + (m.run_count || 0), 0);
+          const famOpen = state.lineageExpandedFamilies.has(fam);
+          return `
+            <div class="lin-side-row fam ${famOpen ? "active" : ""}" data-lin-fam-toggle="${esc(fam)}">
+              <span class="fam-title">${famOpen ? "▾" : "▸"} ${esc(fam)}</span>
+              <span class="lin-side-title">${members.length} 个小版本</span>
+              <span class="ver-stats">${famRuns ? `${famRuns}次` : "—"}</span>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>
+    ${crossResumes.length ? `<div class="baseline-note">检测到 <strong>${crossResumes.length}</strong> 次跨版本续跑，点击对应版本节点可查看来源。</div>` : ""}
+  `;
+
+  // 中栏：分层 SVG 血缘树（第 0 列是 v0.x 主干，展开的子版本沿第 1 列挂载，父子关系一目了然）
+  const rowH = 54;
+  const famH = 44;
+  const rowTop = [];
+  let yCursor = 0;
+  for (const r of displayRows) {
+    const h = r.type === "family" ? famH : rowH;
+    rowTop.push({ top: yCursor, mid: yCursor + h / 2, h });
+    yCursor += h;
+  }
+  const svgW = 54;
+  const svgH = Math.max(famH, yCursor);
+  const trunkX = 16;
+  const subX = 38;
+
+  const edgeParts = [];
+  const famRowIdx = displayRows
+    .map((r, i) => (r.type === "family" ? i : -1))
+    .filter((i) => i >= 0);
+  // 主干连线：v0.7 ── v0.6 ── v0.5 ── ...
+  for (let i = 0; i < famRowIdx.length - 1; i++) {
+    const y1 = rowTop[famRowIdx[i]].mid;
+    const y2 = rowTop[famRowIdx[i + 1]].mid;
+    edgeParts.push(`<path d="M ${trunkX} ${y1} L ${trunkX} ${y2}" class="lin-edge trunk" />`);
+  }
+  // 展开系列内的子节点分支连线：trunkX → subX 纵向串联，再连向每个子节点
+  const dotParts = [];
+  displayRows.forEach((r, i) => {
+    const { mid } = rowTop[i];
+    if (r.type === "family") {
+      const isLatestFam = r.fam === famOrder[0];
+      const hasRun = r.members.some((m) => m.run_count > 0);
+      if (r.famOpen) {
+        const lastChildIdx = i + r.members.length;
+        if (lastChildIdx > i && rowTop[lastChildIdx]) {
+          edgeParts.push(
+            `<path d="M ${trunkX} ${mid} C ${trunkX} ${mid + 16}, ${subX} ${mid + 6}, ${subX} ${rowTop[i + 1].mid}" class="lin-edge hot" />`
+          );
+          if (lastChildIdx > i + 1) {
+            edgeParts.push(
+              `<path d="M ${subX} ${rowTop[i + 1].mid} L ${subX} ${rowTop[lastChildIdx].mid}" class="lin-edge hot" />`
+            );
+          }
+        }
+      }
+      dotParts.push(`<circle cx="${trunkX}" cy="${mid}" r="6.5" class="lin-dot ${isLatestFam ? "latest" : (hasRun ? "has-run" : "")}" data-lin-fam-toggle="${esc(r.fam)}"><title>${esc(r.fam)} 系列（点击展开/折叠）</title></circle>`);
+    } else {
+      const n = r.node;
+      const isSel = n.version === selVer;
+      const isLatest = n.version === data.latest_version;
+      const cls = isSel ? "sel" : (n.running > 0 ? "live" : (isLatest ? "latest" : (n.run_count > 0 ? "has-run" : "")));
+      dotParts.push(`<circle cx="${subX}" cy="${mid}" r="${isSel ? 5.5 : 4.2}" class="lin-dot ${cls}" data-lin-ver="${esc(n.version)}"><title>${esc(n.version)} · ${esc(n.short_sha)}</title></circle>`);
+    }
+  });
+  const pathsHtml = edgeParts.join("");
+  const dotsHtml = dotParts.join("");
+
+  const rowsHtml = displayRows
+    .map((r, i) => {
+      const { h } = rowTop[i];
+      if (r.type === "family") {
+        const isLatestFam = r.fam === famOrder[0];
+        const totalRuns = r.members.reduce((a, m) => a + (m.run_count || 0), 0);
+        const totalOk = r.members.reduce((a, m) => a + (m.passed || 0), 0);
+        const totalBud = r.members.reduce((a, m) => a + (m.budget_exhausted || 0), 0);
+        const rangeTxt = r.members.length > 1
+          ? `${r.members[r.members.length - 1].version} → ${r.members[0].version}`
+          : (r.members[0]?.version || "");
+        const stParts = [`${r.members.length}版`];
+        if (totalRuns) stParts.push(`${totalRuns}次`);
+        if (totalOk) stParts.push(`✓${totalOk}`);
+        if (totalBud) stParts.push(`熔${totalBud}`);
+        return `
+          <div class="lin-fam-row ${r.famOpen ? "open" : ""}" style="height:${h}px" data-lin-fam-toggle="${esc(r.fam)}">
+            <div class="lin-node-top">
+              <span class="ver-caret">${r.famOpen ? "▾" : "▸"}</span>
+              <span class="fam-title">${esc(r.fam)}</span>
+              ${isLatestFam ? `<span class="badge b-run">最新系列</span>` : ""}
+              <span class="lin-sha">${esc(rangeTxt)}</span>
+              <span class="lin-date"></span>
+              <span class="lin-stat-pill ${totalRuns ? "on" : ""}">${esc(stParts.join(" · "))}</span>
+            </div>
+          </div>
+        `;
+      }
+      const n = r.node;
+      const isSel = n.version === selVer;
+      const isRel = relNodes.has(n.version);
+      const isLatest = n.version === data.latest_version;
+      const stats = [];
+      if (n.run_count) stats.push(`${n.run_count}次`);
+      if (n.passed) stats.push(`✓${n.passed}`);
+      if (n.budget_exhausted) stats.push(`熔${n.budget_exhausted}`);
+      if (n.running) stats.push(`运行${n.running}`);
+      const resumeChip = (n.resumed_from_versions || []).length
+        ? `<span class="badge b-men" title="含跨版本续跑记录">续自 ${esc(n.resumed_from_versions.join("/"))}</span>`
+        : "";
+      return `
+        <div class="lin-node-row sub ${isSel ? "active" : (isRel ? "related" : "")}" style="height:${h}px" data-lin-ver="${esc(n.version)}">
+          <div class="lin-node-top">
+            <span class="ver-title">${esc(n.version)}</span>
+            ${isLatest ? `<span class="badge b-run">最新</span>` : ""}
+            ${kindBadge(n.kind)}
+            <code class="lin-sha">${esc(n.short_sha)}</code>
+            ${resumeChip}
+            <span class="lin-date">${esc(fmtShortTime(n.date))}</span>
+            <span class="lin-stat-pill ${n.run_count ? "on" : ""}">${esc(stats.length ? stats.join(" · ") : "未实跑")}</span>
+          </div>
+          <div class="lin-node-title">${esc(n.title)}</div>
+        </div>
+      `;
+    })
+    .join("");
+
+  let detailHtml = "";
+  if (selNode) {
+    const pLinks = (selNode.parents || []).map((p) => `<button type="button" class="lin-rel-btn" data-lin-ver="${esc(p)}">← ${esc(p)}</button>`).join(" ") || `<span class="review-empty">起始基线版本</span>`;
+    const cLinks = (selNode.children || []).map((c) => `<button type="button" class="lin-rel-btn" data-lin-ver="${esc(c)}">${esc(c)} →</button>`).join(" ") || `<span class="review-empty">当前最新版本</span>`;
+    const runChips = (selNode.runs_brief || []).length
+      ? selNode.runs_brief.map((r) => {
+          const mark = r.exact_match === true || r.semantic_match === true ? "✓" : r.status === "budget_exhausted" ? "熔" : r.status === "running" ? "…" : "·";
+          const cls = r.exact_match === true || r.semantic_match === true ? "ok" : r.status === "running" ? "run" : "";
+          return `<button type="button" class="lin-run-btn ${cls}" data-jump-run="${esc(r.run_id)}" title="${esc(r.run_id)}">${esc(r.question_id)} ${mark} ${esc(fmtMs(r.elapsed_ms))}</button>`;
+        }).join("")
+      : `<span class="review-empty">该版本暂无实跑记录</span>`;
+    const resumesHere = (data.resume_edges || []).filter((e) => e.child_version === selNode.version || e.parent_version === selNode.version);
+    const resumeHtml = resumesHere.length
+      ? `<div class="lin-detail-row"><span class="kv-k">续跑血缘</span><div class="lin-chips-wrap">${resumesHere.slice(0, 12).map((e) => `<span class="badge b-muted">${esc(e.parent_version)}/${esc(e.child_qid)} → ${esc(e.child_version)} @ ${esc(e.step || "cp")}</span>`).join("")}</div></div>`
+      : "";
+    detailHtml = `
+      <div class="lin-detail-card">
+        <div class="lin-detail-head">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong style="font-family:var(--font-mono);font-size:14px;">${esc(selNode.version)}</strong>
+            ${kindBadge(selNode.kind)}
+            <code class="lin-sha">${esc(selNode.short_sha)}</code>
+            <span class="lin-date">${esc(fmtShortTime(selNode.date))}</span>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-ghost" id="btn-lin-expand-ver">在左侧展开该版本</button>
+            <button type="button" class="btn btn-primary" id="btn-lin-back-top">返回运行视图</button>
+          </div>
+        </div>
+        <div class="lin-detail-msg">${esc(selNode.raw_subject)}</div>
+        <div class="lin-detail-row"><span class="kv-k">上游父版本</span><div class="lin-chips-wrap">${pLinks}</div></div>
+        <div class="lin-detail-row"><span class="kv-k">下游演进</span><div class="lin-chips-wrap">${cLinks}</div></div>
+        <div class="lin-detail-row"><span class="kv-k">本版实跑 (${selNode.run_count})</span><div class="lin-chips-wrap">${runChips}</div></div>
+        ${resumeHtml}
+      </div>
+    `;
+  }
+
+  lp.innerHTML = `
+    <div class="lin-topbar">
+      <div>
+        <strong style="font-size:13.5px;">版本迭代血缘图</strong>
+        <span class="lin-sub">自 Git 标签父子提交真实生成 · 点击任一节点查看上下游与实跑记录</span>
+      </div>
+      <div style="display:flex;gap:6px;">
+        <button type="button" class="btn btn-ghost" id="btn-lin-refresh">刷新</button>
+        <button type="button" class="btn btn-ghost" id="btn-lin-close">返回运行视图</button>
+      </div>
+    </div>
+    ${detailHtml}
+    <div class="lin-graph-scroll">
+      <div class="lin-graph-wrap" style="grid-template-columns:${svgW}px minmax(0,1fr);">
+        <svg class="lin-svg" width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
+          ${pathsHtml}
+          ${dotsHtml}
+        </svg>
+        <div class="lin-rows">${rowsHtml}</div>
+      </div>
+    </div>
+  `;
+
+  const bindSelectVer = (root) => {
+    root.querySelectorAll("[data-lin-ver]").forEach((node) => {
+      node.addEventListener("click", () => {
+        const v = node.dataset.linVer;
+        state.lineageSelectedVer = v;
+        state.lineageExpandedFamilies.add(versionFamily(v));
+        renderLineageViews();
+      });
+    });
+    root.querySelectorAll("[data-lin-fam-toggle]").forEach((node) => {
+      node.addEventListener("click", () => {
+        const f = node.dataset.linFamToggle;
+        if (state.lineageExpandedFamilies.has(f)) state.lineageExpandedFamilies.delete(f);
+        else state.lineageExpandedFamilies.add(f);
+        renderLineageViews();
+      });
+    });
+  };
+  bindSelectVer(lp);
+  bindSelectVer(ll);
+
+  $("btn-lin-expand-all")?.addEventListener("click", () => {
+    const allOpen = famOrder.every((f) => state.lineageExpandedFamilies.has(f));
+    state.lineageExpandedFamilies = allOpen ? new Set(famOrder.slice(0, 1)) : new Set(famOrder);
+    renderLineageViews();
+  });
+
+  lp.querySelectorAll("[data-jump-run]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const rid = btn.dataset.jumpRun;
+      switchLeftTab("runs");
+      await selectRun(rid);
+    });
+  });
+  const chkOnly = $("chk-lin-only-runs");
+  if (chkOnly) chkOnly.addEventListener("change", () => {
+    state.lineageOnlyWithRuns = chkOnly.checked;
+    renderLineageViews();
+  });
+  const backFn = () => switchLeftTab("runs");
+  $("btn-lin-back-left")?.addEventListener("click", backFn);
+  $("btn-lin-back-top")?.addEventListener("click", backFn);
+  $("btn-lin-close")?.addEventListener("click", backFn);
+  $("btn-lin-refresh")?.addEventListener("click", () => loadAndRenderLineage());
+  $("btn-lin-expand-ver")?.addEventListener("click", () => {
+    if (selVer) {
+      state.expandedFamilies.add(versionFamily(selVer));
+      state.expandedVersions.add(selVer);
+    }
+    switchLeftTab("runs");
+    renderLeftRuns();
+  });
+}
+
 function wireEvents() {
   document.querySelectorAll("[data-left-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.leftTab = btn.dataset.leftTab;
-      document.querySelectorAll("[data-left-tab]").forEach((b) => b.classList.toggle("active", b === btn));
-      $("left-runs-view").classList.toggle("hidden", state.leftTab !== "runs");
-      $("left-matrix-view").classList.toggle("hidden", state.leftTab !== "matrix");
-    });
+    btn.addEventListener("click", () => switchLeftTab(btn.dataset.leftTab));
   });
   document.querySelectorAll("[data-right-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {

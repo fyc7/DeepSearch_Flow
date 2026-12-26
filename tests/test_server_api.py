@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -7,6 +8,7 @@ from fastapi.testclient import TestClient
 import web.server as srv
 from deepsearch_flow.config import FlowConfig, ModelSpec
 from deepsearch_flow.events import TraceEmitter
+from deepsearch_flow.runner import infer_run_version
 from deepsearch_flow.schemas import RunSummary
 from deepsearch_flow.workspace import RunWorkspace
 
@@ -71,6 +73,25 @@ def test_web_ui_and_api_smoke(tmp_path: Path, monkeypatch):
     assert client.post("/api/run", json={"question_id": "Q4", "max_total_tool_calls": 9999}).status_code == 422
 
 
+def test_selected_eval_queues_only_requested_questions_once(monkeypatch):
+    model = ModelSpec(model="fake", api_key="offline", base_url="http://x")
+    cfg = FlowConfig(lead_model=model, flash_model=model, data_dir=Path(__file__).resolve().parents[1] / "data")
+    monkeypatch.setattr(srv, "load_config", lambda **kwargs: cfg)
+    monkeypatch.setattr(srv.manager, "cfg", cfg)
+    jobs = []
+    monkeypatch.setattr(srv.manager, "start_jobs", lambda batch, label: jobs.extend(batch) or {"label": label})
+    client = TestClient(srv.app)
+    for bad in ([], ["Q1", "q1"], ["Q99"]):
+        assert client.post("/api/eval", json={"question_ids": bad}).status_code == 422
+    assert not jobs
+    selected = ["Q1", "Q5", "Q7", "Q11"]
+    response = client.post("/api/eval", json={"question_ids": selected, "max_total_steps": 36,
+                                               "max_total_tool_calls": 90})
+    assert response.status_code == 200
+    assert [j["question_id"] for j in jobs] == selected
+    assert all(j["max_total_steps"] == 36 and j["max_total_tool_calls"] == 90 for j in jobs)
+
+
 def test_mark_stale_running_runs(tmp_path: Path):
     runs_dir = tmp_path / "runs"
     ws_stale = RunWorkspace(runs_dir, "stale_r1")
@@ -86,3 +107,76 @@ def test_mark_stale_running_runs(tmp_path: Path):
     assert "中断" in ws_stale.load_meta().error
     assert ws_active.load_meta().status == "running"
     assert ws_done.load_meta().status == "completed"
+
+
+def test_version_grouping_inference_and_overview(tmp_path: Path, monkeypatch):
+    timeline = [
+        (datetime.fromisoformat("2026-12-26T17:26:25+08:00"), "v0.1.0"),
+        (datetime.fromisoformat("2026-12-26T23:41:32+08:00"), "v0.7.2"),
+        (datetime.fromisoformat("2026-12-27T00:15:43+08:00"), "v0.7.3"),
+    ]
+    assert infer_run_version("2026-12-26T17:00:00+08:00", timeline=timeline) == "v0.1.0"
+    assert infer_run_version("2026-12-26T23:45:00+08:00", timeline=timeline) == "v0.7.2"
+    assert infer_run_version("2026-12-27T00:16:17+08:00", timeline=timeline) == "v0.7.3"
+    assert infer_run_version("2026-12-27T00:16:17+08:00", explicit_version="v0.9.9", timeline=timeline) == "v0.9.9"
+
+    tmp_cfg = FlowConfig(
+        lead_model=ModelSpec(model="deepseek-chat", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="deepseek-chat", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    monkeypatch.setattr(srv, "cfg", tmp_cfg)
+    monkeypatch.setattr(srv.manager, "cfg", tmp_cfg)
+    ws_old = RunWorkspace(tmp_cfg.runs_dir, "old_r")
+    ws_old.save_meta(RunSummary(run_id="old_r", question="q_old", question_id="Q1", created_at="2026-12-26T23:45:00+08:00", status="completed"))
+    ws_new = RunWorkspace(tmp_cfg.runs_dir, "new_r")
+    ws_new.save_meta(RunSummary(run_id="new_r", question="q_new", question_id="Q5", created_at="2026-12-27T00:16:17+08:00", app_version="v0.7.3", status="running"))
+
+    client = TestClient(srv.app)
+    body = client.get("/api/overview").json()
+    assert body["current_version"].startswith("v")
+    by_id = {r["run_id"]: r["app_version"] for r in body["runs"]}
+    assert by_id["old_r"] == "v0.7.2"
+    assert by_id["new_r"] == "v0.7.3"
+
+
+def test_lineage_endpoint_and_resume_edges(tmp_path: Path, monkeypatch):
+    tmp_cfg = FlowConfig(
+        lead_model=ModelSpec(model="deepseek-chat", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="deepseek-chat", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    monkeypatch.setattr(srv, "cfg", tmp_cfg)
+    monkeypatch.setattr(srv.manager, "cfg", tmp_cfg)
+    RunWorkspace(tmp_cfg.runs_dir, "p_r1").save_meta(
+        RunSummary(run_id="p_r1", question="q1", question_id="Q1", app_version="v0.6.7", status="budget_exhausted")
+    )
+    RunWorkspace(tmp_cfg.runs_dir, "c_r2").save_meta(
+        RunSummary(
+            run_id="c_r2",
+            question="q1",
+            question_id="Q1",
+            app_version="v0.6.8",
+            parent_run_id="p_r1",
+            resumed_from_step="03_after_lead_r3",
+            status="completed",
+            exact_match=True,
+        )
+    )
+
+    client = TestClient(srv.app)
+    r = client.get("/api/lineage")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["total_versions"] >= 10
+    assert body["nodes"][0]["version"] == body["latest_version"]
+    assert any(e["from"] == "v0.7.2" and e["to"] == "v0.7.3" for e in body["edges"])
+    assert body["resume_edges"] and body["resume_edges"][0]["parent_version"] == "v0.6.7"
+    assert body["resume_edges"][0]["child_version"] == "v0.6.8"
+    n_map = {n["version"]: n for n in body["nodes"]}
+    assert n_map["v0.6.8"]["run_count"] == 1 and n_map["v0.6.8"]["passed"] == 1
+    assert n_map["v0.6.8"]["resumed_from_versions"] == ["v0.6.7"]

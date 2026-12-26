@@ -17,7 +17,7 @@ from deepsearch_flow.config import PROJECT_ROOT, load_config
 from deepsearch_flow.evaluator import load_old_baseline_summary
 from deepsearch_flow.events import load_trace_events
 from deepsearch_flow.events import TraceEmitter, utc_now_iso
-from deepsearch_flow.runner import BatchManager, load_questions
+from deepsearch_flow.runner import BatchManager, infer_run_version, load_questions, load_version_lineage, resolve_app_version
 from deepsearch_flow.workspace import RunWorkspace
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -57,7 +57,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="DeepSearch_Flow Trace Workbench", version="0.1.0", lifespan=_lifespan)
+app = FastAPI(title="DeepSearch_Flow Trace Workbench", version=resolve_app_version(), lifespan=_lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
@@ -71,6 +71,7 @@ class RunRequest(BaseModel):
 
 class EvalRequest(BaseModel):
     limit: int = Field(default=11, ge=1, le=11)
+    question_ids: Optional[list[str]] = Field(default=None, min_length=1, max_length=11)
     max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
     max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
 
@@ -112,6 +113,7 @@ async def api_overview():
     passed = sum(1 for r in scored if r.get("exact_match") is True)
     cit_ok = sum(1 for r in scored if r.get("citation_ok") is True)
     return {
+        "current_version": resolve_app_version(),
         "models": {
             "lead": cfg.lead_model.model,
             "flash": cfg.flash_model.model,
@@ -121,6 +123,7 @@ async def api_overview():
             "subagent_timeout_s": cfg.guardrails.subagent_timeout_s,
             "max_total_steps": cfg.guardrails.max_total_steps,
             "max_total_tool_calls": cfg.guardrails.max_total_tool_calls,
+            "max_total_seconds": cfg.guardrails.max_total_seconds,
         },
         "batch": manager.batch_info,
         "runs": runs,
@@ -133,6 +136,11 @@ async def api_overview():
         },
         "baseline": load_old_baseline_summary(OLD_BASELINE_RUNS),
     }
+
+
+@app.get("/api/lineage")
+async def api_lineage():
+    return load_version_lineage(manager.list_runs())
 
 
 @app.get("/api/runs/{run_id}")
@@ -151,8 +159,10 @@ async def api_run_detail(run_id: str):
                 subagents[p.stem] = json.loads(p.read_text(encoding="utf-8"))
             except Exception:
                 continue
+    meta_dict = meta.model_dump()
+    meta_dict["app_version"] = infer_run_version(meta.created_at, meta.app_version)
     return {
-        "meta": meta.model_dump(),
+        "meta": meta_dict,
         "events": load_trace_events(ws.trace_path),
         "citations": citations,
         "checkpoints": ws.list_checkpoints(),
@@ -249,7 +259,15 @@ async def api_start_eval(req: EvalRequest):
     if not runtime_cfg.lead_model.api_key:
         raise HTTPException(status_code=400, detail="缺少 DASHSCOPE_API_KEY，请先配置 DeepSearch_Flow/.env")
     manager.cfg = runtime_cfg
-    rows = load_questions(runtime_cfg)[: req.limit]
+    rows = load_questions(runtime_cfg)
+    if req.question_ids is not None:
+        selected = [qid.strip().upper() for qid in req.question_ids]
+        by_id = {q["question_id"]: q for q in rows}
+        if len(selected) != len(set(selected)) or any(qid not in by_id for qid in selected):
+            raise HTTPException(status_code=422, detail="题号重复或不存在")
+        rows = [by_id[qid] for qid in selected]
+    else:
+        rows = rows[: req.limit]
     jobs = [
         {
             "question_id": r["question_id"],
@@ -261,7 +279,8 @@ async def api_start_eval(req: EvalRequest):
         for r in rows
     ]
     try:
-        info = manager.start_jobs(jobs, label=f"验收 {len(jobs)} 题")
+        label = "复测 " + " / ".join(selected) if req.question_ids else f"验收 {len(jobs)} 题"
+        info = manager.start_jobs(jobs, label=label)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return info

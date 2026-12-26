@@ -429,7 +429,11 @@ async def run_subagent(
     sys_base = EXPLORER_SYSTEM if agent_type == "explorer" else VERIFIER_SYSTEM
     sys_prompt = f"{sys_base}\n\n{skills.render_index_prompt()}"
 
-    verified_hyps = [f"- [{h.id}] {h.claim} ({','.join(h.citation_ids)})" for h in brief.hypotheses if h.status == "verified"]
+    verified_hyps = [
+        f"- [{h.id}] {h.claim} ({','.join(h.citation_ids)})"
+        for h in brief.hypotheses
+        if h.status == "verified" and not h.needs_relevance_check and not h.review_required
+    ]
     context_lines = [
         f"原始问题：{question}",
         f"硬约束（只读铁律）：{'；'.join(brief.hard_constraints) or '详见原题'}",
