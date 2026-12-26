@@ -53,8 +53,9 @@ function statusBadge(status) {
     rejected: ["b-err", "已否决"],
     insufficient: ["b-muted", "缺证据"],
     verified: ["b-ok", "已核实"],
-    discarded: ["b-err", "已作废"],
-    pending: ["b-muted", "待验"],
+    discarded: ["b-err", "确凿证伪"],
+    pending: ["b-warn", "待重验"],
+    stale: ["b-muted", "搁置"],
   };
   const [cls, label] = map[status] || ["b-muted", status || "—"];
   return `<span class="badge ${cls}">${esc(label)}</span>`;
@@ -269,9 +270,11 @@ function renderRunHeader() {
   const hypHtml = (m.hypotheses || []).length
     ? `<div class="checklist-strip">${m.hypotheses.map((h) => {
         const cls = h.status === "verified" ? "ok" : h.status === "discarded" ? "no" : "";
-        const icon = h.status === "verified" ? "✓" : h.status === "discarded" ? "✗" : "·";
+        const icon = h.status === "verified" ? "✓" : h.status === "discarded" ? "✗" : h.status === "stale" ? "⏸" : (h.retry_priority ? "↻" : "·");
+        const att = h.attempts ? ` ${h.attempts}/${h.max_attempts || 3}` : "";
         const cid = (h.citation_ids || []).length && h.status === "verified" ? ` [${esc(h.citation_ids[0])}]` : "";
-        return `<span class="chk-pill ${cls}" title="${esc(h.evidence || h.claim)}">${esc(h.id)} ${icon} ${esc((h.claim || "").slice(0, 22))}${cid}</span>`;
+        const tip = [h.evidence || h.claim, (h.rewrite_queries || []).length ? `改写建议: ${h.rewrite_queries.join(" / ")}` : ""].filter(Boolean).join(" | ");
+        return `<span class="chk-pill ${cls}" title="${esc(tip)}">${esc(h.id)} ${icon}${att} ${esc((h.claim || "").slice(0, 20))}${cid}</span>`;
       }).join("")}</div>`
     : "";
 
@@ -360,6 +363,7 @@ function buildTimelineNodes(events) {
       "lead_turn",
       "hypothesis_verified",
       "hypothesis_added",
+      "rejected_clue_added",
       "middleware_block",
       "middleware_summarize",
       "middleware_repair",
@@ -384,7 +388,11 @@ function buildTimelineNodes(events) {
       } else if (t === "node_end" && ev.span_id === "finalize") {
         subline = (d.rationale || "").slice(0, 80);
       } else if (t === "hypothesis_verified") {
-        subline = `${d.evidence || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""} · 不占子代理配额`;
+        const rw = (d.rewrite_queries || []).length ? ` ｜ 改写建议: ${d.rewrite_queries.join(" / ")}` : "";
+        const prio = d.retry_priority ? " [优先重试]" : "";
+        subline = `${d.evidence || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""}${prio}${rw}`;
+      } else if (t === "rejected_clue_added") {
+        subline = `确凿反证 ${(d.citation_ids || []).join(",")}：${(d.reason || "").slice(0, 70)}`;
       } else if (t === "hypothesis_added") {
         subline = `映射约束：${d.mapped_constraint || "—"}`;
       } else if (t === "middleware_block") {

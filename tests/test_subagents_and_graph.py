@@ -125,8 +125,12 @@ class _FakeFlash:
             return AIMessage(content='{"summary":"too late"}')
         if "猜测核验员" in text:
             if "(H2)" in text:
-                return AIMessage(content='{"status":"discarded","evidence":"原文未支持近战刀同名，属窄化猜测","citation_ids":[]}')
-            return AIMessage(content='{"status":"verified","evidence":"原文证实 Bucky 早期译作重炮","citation_ids":["C1"]}')
+                return AIMessage(
+                    content='{"status":"discarded","conflict_confirmed":true,"rejected_pattern":"Valorant melee knife 同名重炮","evidence":"原文明确否认近战刀名与目标角色相同","citation_ids":["C1"],"rewrite_queries":[]}'
+                )
+            return AIMessage(
+                content='{"status":"verified","conflict_confirmed":false,"evidence":"原文证实 Bucky 早期译作重炮","citation_ids":["C1"],"rewrite_queries":[]}'
+            )
         if "搜索结果重排过滤器" in text:
             return AIMessage(content='[{"index":1,"score":9.5,"reason":"权威条目"}]')
         if "严谨的事实提取专家" in text:
@@ -248,3 +252,53 @@ async def test_hypothesis_verify_outside_subagent_limit_and_resume(tmp_path: Pat
     assert resumed.chain_complete is True
     assert resumed.hypothesis_checks == 2
     assert (tmp_path / "runs" / "base_run" / "meta.json").exists()
+    # 确认确凿反证 H2 已进入全局已证伪死胡同清单
+    assert any("Valorant melee knife" in x.get("pattern", "") for x in summary.rejected_clues)
+
+
+async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
+    """验证：① 无确凿冲突引用时代码拦截 discarded 误杀；② 返回改写查询；③ 尝试满 3 次转 stale 而非 discarded。"""
+    from deepsearch_flow.schemas import HypothesisItem
+    from deepsearch_flow.subagents import verify_hypothesis_item
+    from deepsearch_flow.middlewares import BudgetGuard
+
+    class _NoProofDiscardFlash:
+        async def ainvoke(self, messages):
+            return AIMessage(
+                content='{"status":"discarded","conflict_confirmed":false,"evidence":"某款游戏里没查到","citation_ids":[],"rewrite_queries":["腾讯 格斗手游 角色 重炮","Valorant 译名 重炮"]}'
+            )
+
+    ws = RunWorkspace(tmp_path / "runs", "gate_test")
+    em = __import__("deepsearch_flow.events", fromlist=["TraceEmitter"]).TraceEmitter(ws.trace_path, "gate_test")
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    searcher = MultiSourceSearcher(
+        [_FakeSearcher([SearchResult(title="T", url="https://example.com/x", snippet="s", source="fake")])]
+    )
+    cits = CitationRegistry()
+    budget = BudgetGuard(cfg.guardrails)
+    h = HypothesisItem(id="H9", claim="待核猜测", max_attempts=3)
+
+    h1, _, _, rej1 = await verify_hypothesis_item(
+        hypothesis=h, query="q1", question="Q", cfg=cfg, flash_llm=_NoProofDiscardFlash(),
+        searcher=searcher, fetcher=_FakeFetcher(), citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
+    )
+    assert h1.status == "pending" and h1.attempts == 1 and rej1 is None
+    assert len(h1.rewrite_queries) == 2
+
+    h2, _, _, rej2 = await verify_hypothesis_item(
+        hypothesis=h1, query="q2", question="Q", cfg=cfg, flash_llm=_NoProofDiscardFlash(),
+        searcher=searcher, fetcher=_FakeFetcher(), citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
+    )
+    assert h2.status == "pending" and h2.attempts == 2 and rej2 is None
+
+    h3, _, _, rej3 = await verify_hypothesis_item(
+        hypothesis=h2, query="q3", question="Q", cfg=cfg, flash_llm=_NoProofDiscardFlash(),
+        searcher=searcher, fetcher=_FakeFetcher(), citations=cits, workspace=ws, emitter=em, budget=budget, token_sink=lambda _: None,
+    )
+    assert h3.status == "stale" and h3.attempts == 3 and rej3 is None

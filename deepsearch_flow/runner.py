@@ -155,6 +155,7 @@ async def execute_run(
         summary.citation_ids = list(final_state.get("citation_ids") or [])
         summary.constraint_checklist = list(final_state.get("constraint_checklist") or [])
         summary.hypotheses = list(final_state.get("hypotheses") or [])
+        summary.rejected_clues = list(final_state.get("rejected_clues") or [])
         summary.hypothesis_checks = int(metrics.get("hypothesis_checks") or 0)
         summary.chain_complete = bool(final_state.get("chain_complete", False))
         summary.status = "budget_exhausted" if final_state.get("budget_reason") else "completed"

@@ -68,12 +68,21 @@ class CompressedEvidence(BaseModel):
 
 
 class HypothesisItem(BaseModel):
-    """模型给出的待验猜测（方案 B）：核验前不算事实，严禁当成下游前提。"""
+    """模型给出的待验猜测（方案 B）：核验前不算事实，严禁当成下游前提。
+    - verified：拿到直接原文 [C#] 证实
+    - discarded：拿到确凿冲突原文 [C#] 证伪（否则代码禁止标 discarded）
+    - pending：未证实也无确凿反证，附 rewrite_queries 供改写扩展重试
+    - stale：达到核验上限（3 次）仍未决，暂停追查但不等于证伪
+    """
     id: str  # 例如 "H1"
     claim: str
     mapped_constraint: str = ""
     suggested_query: str = ""
-    status: Literal["pending", "verified", "discarded"] = "pending"
+    status: Literal["pending", "verified", "discarded", "stale"] = "pending"
+    attempts: int = 0
+    max_attempts: int = 3
+    retry_priority: bool = False
+    rewrite_queries: list[str] = Field(default_factory=list)
     evidence: str = ""
     citation_ids: list[str] = Field(default_factory=list)
 
@@ -138,6 +147,7 @@ class RunSummary(BaseModel):
     chain_complete: Optional[bool] = None
     constraint_checklist: list[dict[str, Any]] = Field(default_factory=list)
     hypotheses: list[dict[str, Any]] = Field(default_factory=list)
+    rejected_clues: list[dict[str, Any]] = Field(default_factory=list)
     hypothesis_checks: int = 0
     exact_match: Optional[bool] = None
     citation_ok: Optional[bool] = None

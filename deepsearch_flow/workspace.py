@@ -149,6 +149,7 @@ class RunWorkspace:
                     "chain_complete": summary.chain_complete,
                     "constraint_checklist": summary.constraint_checklist,
                     "hypotheses": summary.hypotheses,
+                    "rejected_clues": summary.rejected_clues,
                     "hypothesis_checks": summary.hypothesis_checks,
                     "exact_match": summary.exact_match,
                     "citation_ok": summary.citation_ok,

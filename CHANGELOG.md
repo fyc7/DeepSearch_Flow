@@ -14,6 +14,20 @@ git revert <commit_sha>
 
 ---
 
+## v0.5.0 (2026-12-26) — 严格反证删除门槛、改写建议、3 次搁置与死胡同黑名单
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **`discarded` 硬门槛**（`subagents.py`、`schemas.py`）：必须同时具备 `conflict_confirmed=True` 与有效反证 `[C#]`，否则拦截维持 `pending` 并输出 `rewrite_queries`（1～2 条改写/扩展查询）；每条猜测最多尝试 **3 次**，满 3 次未决转 `stale`（搁置 ≠ 证伪）。
+- **防遗忘重试 + 死胡同共享清单**（`graph.py`、`subagents.py`、`app.js`）：搜索源报错导致的 `pending` 自动标 `retry_priority=True` 置顶提示 Lead；所有确凿冲突方向写入全局 `rejected_clues` 并注入全部子代理避免重复搜索。
+
+---
+
+## v0.4.1 (2026-12-26) — UI 手动调整最大调用轮次与工具上限
+
+- 顶部增加 `轮次`（`max_total_steps`）与 `工具`（`max_total_tool_calls`）输入框，仅对当次运行/验收/续跑生效。
+
+---
+
 ## v0.4.0 (2026-12-26) — 取消质疑机制，改用轻量猜测核验（不计子代理上限）
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。

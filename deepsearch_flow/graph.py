@@ -47,6 +47,7 @@ class FlowState(TypedDict, total=False):
     question: str
     brief: dict[str, Any]
     hypotheses: list[dict[str, Any]]
+    rejected_clues: list[dict[str, Any]]
     messages: list[BaseMessage]
     summary_text: str
     known_aliases: dict[str, list[str]]
@@ -87,13 +88,16 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 1. **始终忠实于 `hard_constraints`（只读铁律）**：`hypotheses` 里的内容只是**待验猜测**。在某条 `H#` 变成 `verified` 之前，**严禁把它当成已知前提塞进下游搜索条件**；如果被标 `discarded`，立刻放弃该方向。
 2. **优先用轻量 `verify_hypothesis` 核验猜测（不占 subagent 并发名额！）**：
    - `verify_hypothesis(hypothesis_id, query="")` 可以并发调用，且**不计入子代理数量上限**；
+   - **优先重试**：若下方有标注 `retry_priority=true`（因搜索源报错/超时未决）或附带 `rewrite_queries`（改写/扩展查询）的 `pending` 猜测，**优先用改写词重试核验**，避免遗忘；
    - 也可以在运行中调用 `add_hypothesis` 登记新猜测再核验。
+   - **只有确凿冲突 `[C#]` 才会记入「已证伪死胡同清单」**；若猜测已达到 3 次仍未决会转为 `stale`（搁置 ≠ 证伪）。
 3. **两类专职子代理（调用 `task`，单轮最多并发 {max_conc} 个）**：
    - `explorer`：宽搜、枚举候选、收集跨语种/跨地区实证别名（解耦未证实前提，只传本端已证实的硬约束，最后再交叉对撞）。
    - `verifier`：当已有候选满足**多项强约束**时，优先派 `verifier` 逐条对照原题硬约束做独立反向核验。
    - `context_mode`：默认 `"isolated"`；前序背景较复杂时用 `"snapshot"`。
 4. **证据链完备性门禁（硬约束）**：
    - 注意 `source_errors`：若是搜索源报错导致 0 条，换词重试，不当作“不存在”。
+   - 绝不再向子代理派发已出现在「已证伪死胡同清单」里的方向/关键词组合。
    - 调用 `submit_answer` 时**必须提供 `constraint_checklist`**，逐条标明每个硬约束的 `status="verified"` 及真实存在的 `citation_id`。
    - 任何约束未拿到直接原文实证（或引用 ID 无效）都会被代码硬拦截退回，严禁把不匹配的实体硬凑在一起！
 
@@ -102,8 +106,11 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 === 只读硬约束（hard_constraints）===
 {constraints_json}
 
-=== 待验猜测表（hypotheses：仅 verified 可作事实前提）===
+=== 待验猜测表（hypotheses：仅 verified 可作事实前提；pending 可用 rewrite_queries 重试）===
 {hypotheses_json}
+
+=== 已证伪死胡同清单（rejected_clues：均已确凿冲突，禁止重复搜索）===
+{rejected_json}
 
 === 阶段摘要（summary_text）===
 {summary_text}
@@ -254,6 +261,7 @@ def serialize_checkpoint_state(
         "question": state.get("question", ""),
         "brief": state.get("brief") or {},
         "hypotheses": state.get("hypotheses") or [],
+        "rejected_clues": state.get("rejected_clues") or [],
         "messages": messages_to_dict(state.get("messages") or []),
         "summary_text": state.get("summary_text", ""),
         "known_aliases": state.get("known_aliases") or {},
@@ -375,6 +383,7 @@ def build_flow_runtime(
         out: dict[str, Any] = {
             "brief": brief.model_dump(),
             "hypotheses": [h.model_dump() for h in hyps],
+            "rejected_clues": [],
             "messages": msgs,
             "summary_text": "",
             "known_aliases": {},
@@ -435,13 +444,20 @@ def build_flow_runtime(
 
         brief_dict = state.get("brief") or {}
         hyps_list = state.get("hypotheses") or []
+        rejected_list = state.get("rejected_clues") or []
+        # 将需优先重试（源报错/超时）的 pending 猜测排在前面，防止遗忘
+        ordered_hyps = sorted(
+            hyps_list,
+            key=lambda h: (0 if (h.get("status") == "pending" and h.get("retry_priority")) else (1 if h.get("status") == "pending" else 2)),
+        )
         cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
         sys_msg = SystemMessage(
             content=LEAD_SYSTEM.format(
                 max_conc=cfg.guardrails.max_subagent_concurrency,
                 skill_index=skills.render_index_prompt(),
                 constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2),
-                hypotheses_json=json.dumps(hyps_list, ensure_ascii=False, indent=2),
+                hypotheses_json=json.dumps(ordered_hyps, ensure_ascii=False, indent=2),
+                rejected_json=json.dumps(rejected_list, ensure_ascii=False, indent=2),
                 summary_text=summary_text or "（暂无）",
                 aliases_json=json.dumps(state.get("known_aliases") or {}, ensure_ascii=False),
                 citation_index="\n".join(cit_lines) or "（暂无引用）",
@@ -508,6 +524,26 @@ def build_flow_runtime(
         sub_results = list(state.get("subagent_results") or [])
         brief_dict = dict(state.get("brief") or {})
         hypotheses = [dict(h) for h in (state.get("hypotheses") or [])]
+        rejected_clues = [dict(rc) for rc in (state.get("rejected_clues") or [])]
+
+        def _record_rejected(entry: Optional[dict[str, Any]]) -> None:
+            if not entry:
+                return
+            pat = str(entry.get("pattern") or "").strip()
+            cids_r = list(entry.get("citation_ids") or [])
+            if not pat or not citations.has_valid_citations(cids_r):
+                return
+            if any(str(x.get("pattern") or "").strip().lower() == pat.lower() for x in rejected_clues):
+                return
+            rejected_clues.append(entry)
+            emitter.emit(
+                "rejected_clue_added",
+                parent_id=span_id,
+                agent="system",
+                title=f"记录已证伪死胡同（后续禁止重搜）: {pat[:38]}",
+                status="warn",
+                data=entry,
+            )
 
         verify_calls: list[dict[str, Any]] = []
         for tc in limited.other_calls:
@@ -639,7 +675,7 @@ def build_flow_runtime(
             item = hyp_by_id.get(hid)
             if item is None:
                 return ("hyp_missing", tc_id, hid)
-            updated, errs, als = await verify_hypothesis_item(
+            updated, errs, als, rej = await verify_hypothesis_item(
                 hypothesis=item,
                 query=q_hint,
                 question=state["question"],
@@ -653,7 +689,7 @@ def build_flow_runtime(
                 budget=budget,
                 token_sink=_add_tokens,
             )
-            return ("hyp", tc_id, updated, errs, als)
+            return ("hyp", tc_id, updated, errs, als, rej)
 
         async def _spawn_task(idx: int, tc: dict[str, Any]):
             tc_id = str(tc.get("id") or f"task_{round_no}_{idx}")
@@ -685,6 +721,7 @@ def build_flow_runtime(
                 emitter=emitter,
                 budget=budget,
                 token_sink=_add_tokens,
+                rejected_clues=rejected_clues,
                 cancel_event=cancel_event,
             )
             return ("task", tc_id, res)
@@ -708,10 +745,12 @@ def build_flow_runtime(
                         )
                     )
                 elif kind == "hyp":
-                    _, tc_id, updated, errs, als = item
+                    _, tc_id, updated, errs, als, rej = item
                     metrics["hypothesis_checks"] += 1
                     if errs:
                         metrics["source_error_events"] += len(errs)
+                    if rej:
+                        _record_rejected(rej)
                     for k, vals in als.items():
                         dst = known_aliases.setdefault(k, [])
                         for v in vals:
@@ -733,6 +772,15 @@ def build_flow_runtime(
                     metrics["subagent_runs"] += 1
                     if res.source_errors:
                         metrics["source_error_events"] += len(res.source_errors)
+                    if res.agent_type == "verifier" and res.verdict == "rejected" and citations.has_valid_citations(res.citation_ids):
+                        _record_rejected(
+                            {
+                                "pattern": res.instruction[:80],
+                                "reason": res.summary[:180],
+                                "citation_ids": res.citation_ids,
+                                "source": res.task_id,
+                            }
+                        )
                     for k, vals in res.aliases.items():
                         dst = known_aliases.setdefault(k, [])
                         for v in vals:
@@ -752,6 +800,7 @@ def build_flow_runtime(
         out: dict[str, Any] = {
             "brief": brief_dict,
             "hypotheses": hypotheses,
+            "rejected_clues": rejected_clues,
             "messages": messages,
             "known_aliases": known_aliases,
             "subagent_results": sub_results,
@@ -877,6 +926,7 @@ def restore_state_from_checkpoint(cp: dict[str, Any]) -> FlowState:
         question=cp.get("question", ""),
         brief=cp.get("brief") or {},
         hypotheses=cp.get("hypotheses") or [],
+        rejected_clues=cp.get("rejected_clues") or [],
         messages=messages_from_dict(cp.get("messages") or []),
         summary_text=cp.get("summary_text", ""),
         known_aliases=cp.get("known_aliases") or {},
