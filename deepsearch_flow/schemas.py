@@ -152,6 +152,8 @@ class RunSummary(BaseModel):
     rejected_clues: list[dict[str, Any]] = Field(default_factory=list)
     hypothesis_checks: int = 0
     exact_match: Optional[bool] = None
+    normalized_match: Optional[bool] = None
+    semantic_match: Optional[bool] = None
     citation_ok: Optional[bool] = None
     failure_category: str = ""
     lead_steps: int = 0

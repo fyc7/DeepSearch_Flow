@@ -231,7 +231,47 @@ async def test_tavily_and_exa_searchers_and_builder(monkeypatch):
     monkeypatch.delenv("IQS_API_KEY", raising=False)
     monkeypatch.delenv("BOCHA_API_KEY", raising=False)
     ms = build_multi_searcher(RetrievalConfig(search_sources="serper,iqs,tavily,exa,bocha,duckduckgo"))
-    assert [s.name for s in ms.searchers] == ["tavily", "exa", "duckduckgo"]
+    assert [s.name for s in ms.searchers] == ["tavily", "exa"]
+    assert [s.name for s in ms.fallback_searchers] == ["duckduckgo"]
+
+
+async def test_primary_vs_fallback_and_normalized_semantic_eval(tmp_path: Path):
+    from deepsearch_flow.evaluator import judge_semantic_match, normalized_answer_match
+
+    # P1: 主力源命中 >= 3 条时不调用免费兜底源；不足 3 条时按需调用
+    fb_called = 0
+
+    class _CountingFallback:
+        name = "duckduckgo"
+
+        async def search_with_error(self, q):
+            nonlocal fb_called
+            fb_called += 1
+            return [SearchResult(title="FB", url="https://fb.example/1", snippet="s", source="ddgs:yahoo")], None
+
+    enough_primary = [
+        SearchResult(title=f"P{i}", url=f"https://p.example/{i}", snippet="s", source="tavily") for i in range(3)
+    ]
+    ms_enough = MultiSourceSearcher([_StubSource("tavily", enough_primary)], fallback_searchers=[_CountingFallback()], fallback_min_results=3)
+    b_enough = await ms_enough.search_batch("q1", workspace=RunWorkspace(tmp_path, "p1a"), use_cache=False)
+    assert fb_called == 0 and len(b_enough.results) == 3 and "duckduckgo" not in b_enough.source_errors
+
+    few_primary = [SearchResult(title="P0", url="https://p.example/0", snippet="s", source="tavily")]
+    ms_few = MultiSourceSearcher([_StubSource("tavily", few_primary)], fallback_searchers=[_CountingFallback()], fallback_min_results=3)
+    b_few = await ms_few.search_batch("q2", workspace=RunWorkspace(tmp_path, "p1b"), use_cache=False)
+    assert fb_called == 1 and len(b_few.results) == 2
+
+    # P2: 归一化匹配（书名号/括号注释）+ 轻量语义等效判分
+    assert normalized_answer_match("《Example Book Title》（A. Example 著）", "Example Book Title") is True
+    assert normalized_answer_match("Max Mustermann（马克斯·穆斯特曼）", "Max Mustermann") is True
+    assert normalized_answer_match("水稻（Oryza sativa L.）", "水稻") is True
+    assert normalized_answer_match("甲方案", "乙方案") is False
+
+    class _FakeJudgeLLM:
+        async def ainvoke(self, messages):
+            return AIMessage(content='{"match": true}')
+
+    assert await judge_semantic_match(_FakeJudgeLLM(), question="出版社?", pred="Example Press", ground_truth="示例出版社") is True
 
 
 async def test_cached_ssl_context_and_hybrid_fetcher_skips_anon_jina():

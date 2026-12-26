@@ -14,6 +14,15 @@ git revert <commit_sha>
 
 ---
 
+## v0.6.9 (2026-12-26) — P0 硬约束 1:1 门禁 + P1 免费源按需兜底 + P2 归一化/语义判分
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **P0 · 防缩水偷渡交卷**（`deepsearch_flow/graph.py`）：`validate_evidence_chain` 新增 `required_constraints` 1:1 校验，强制 `submit_answer` 与 `finalize_answer_node` 原样覆盖每一条只读 `brief.hard_constraints`（杜绝自编短清单绕过 `chain_complete=True`）。
+- **P1 · 免费源真兜底**（`deepsearch_flow/tools/search_tool.py`）：`MultiSourceSearcher` 区分主力 API 源（`tavily/exa/serper/iqs/bocha`）与免费兜底源（`duckduckgo/wikipedia`）；主力源去重结果 `>= 3`（可配 `FALLBACK_MIN_RESULTS`）时直接跳过兜底源，消除 98% 无效超时报错并提速；无付费/月免 Key 时自动升格为纯免费模式。
+- **P2 · 归一化与语义等效判分**（`deepsearch_flow/evaluator.py`、`schemas.py`、`runner.py`、`web/static/app.js`）：保留严格 `exact_match`，新增 `normalized_match`（去书名号/引号/括号注释）与 `semantic_match`（仅未命中时调 1 次 Flash 判断中英译名/简称等价），UI 显示 `语义匹配 ✓` 徽标。
+
+---
+
 ## v0.6.8 (2026-12-26) — 汇总区「跟随末行」开关与自由拖拽调高
 
 - **跟随末行**（`web/static/app.js`、`web/static/styles.css`）：`✓ 已查过 · 可以确认` 与 `✗ 已查过 · 不符合` 吸顶标题栏右上角分别新增 `↓ 跟随末行` 开关按钮，开启后实时流刷新始终保持在最末行；未开启时保留当前滚动位置不跳回顶部。

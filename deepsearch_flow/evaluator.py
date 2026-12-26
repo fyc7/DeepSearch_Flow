@@ -44,6 +44,64 @@ def quasi_exact_match(pred: str, ground_truth: str) -> bool:
     return normalize_text(pr) == normalize_text(gt)
 
 
+def strip_gloss_and_wrappers(s: str) -> str:
+    """去除末尾/行内括号注释（如译名、拉丁学名、出版说明）与外层书名号/引号，保留主体答案。"""
+    txt = (s or "").strip()
+    txt = re.sub(r"（[^）]*）", "", txt)
+    txt = re.sub(r"\([^)]*\)", "", txt)
+    txt = txt.strip().strip("《》「」『』\"'“”‘’")
+    return txt.strip()
+
+
+def normalized_answer_match(pred: str, ground_truth: str) -> bool:
+    """归一化匹配：兼容书名号、引号、中英文括号注释与数字标点差异（不改变严格 exact_match）。"""
+    if quasi_exact_match(pred, ground_truth):
+        return True
+    p_core = strip_gloss_and_wrappers(pred)
+    g_core = strip_gloss_and_wrappers(ground_truth)
+    if not p_core or not g_core:
+        return False
+    return quasi_exact_match(p_core, g_core)
+
+
+async def judge_semantic_match(
+    flash_llm: Any,
+    *,
+    question: str,
+    pred: str,
+    ground_truth: str,
+    token_sink: Optional[Any] = None,
+) -> bool:
+    """轻量语义等效判分：处理跨语种译名/简称等价（如外文原名 vs 中文标准译名）；失败时回退归一化匹配。"""
+    if normalized_answer_match(pred, ground_truth):
+        return True
+    if not (pred or "").strip() or not (ground_truth or "").strip() or flash_llm is None:
+        return False
+    from langchain_core.messages import HumanMessage
+    from .config import extract_token_usage
+
+    prompt = (
+        "你是客观问答判分员。请判断「模型答案」与「参考答案」在针对原题时是否指向同一个实体/数值/结论"
+        "（允许中英文译名、全简称、书名号/括号注释差异；但若缺关键组成部分、实体不同或答非所问必须判 false）。\n"
+        f"原题：{question}\n"
+        f"参考答案：{ground_truth}\n"
+        f"模型答案：{pred}\n"
+        '严格只输出 JSON：{"match": true}'
+    )
+    try:
+        resp = await flash_llm.ainvoke([HumanMessage(content=prompt)])
+        if token_sink is not None:
+            token_sink(extract_token_usage(resp))
+        raw = str(getattr(resp, "content", "") or "").strip()
+        m = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        if not m:
+            return False
+        obj = json.loads(m.group(0))
+        return bool(obj.get("match", False))
+    except Exception:
+        return False
+
+
 def classify_failure(
     *,
     summary: RunSummary,
@@ -55,7 +113,7 @@ def classify_failure(
         return "budget_exhausted"
     if summary.status == "failed":
         return "runtime_error"
-    if summary.exact_match is True:
+    if summary.exact_match is True or summary.semantic_match is True:
         return "" if summary.citation_ok else "missing_citation"
     if summary.source_error_events > 0 and not summary.final_answer:
         return "source_error"

@@ -383,11 +383,19 @@ class WikipediaSearcher:
 
 
 class MultiSourceSearcher:
-    """并发多源搜索 + URL 归一化去重 + 轮询交错合并 + 线程/协程隔离的报错分类回执。"""
+    """并发多源搜索 + URL 归一化去重 + 按需免费源兜底（主力源足够时不触发兜底，避免超时噪声）。"""
 
-    def __init__(self, searchers: list[AsyncSearcher], max_results: int = 10):
+    def __init__(
+        self,
+        searchers: list[AsyncSearcher],
+        max_results: int = 10,
+        fallback_searchers: Optional[list[AsyncSearcher]] = None,
+        fallback_min_results: int = 3,
+    ):
         self.name = "multi_source"
         self.searchers = searchers
+        self.fallback_searchers = list(fallback_searchers or [])
+        self.fallback_min_results = max(1, int(fallback_min_results))
         self.max_results = max_results
 
     @staticmethod
@@ -430,56 +438,71 @@ class MultiSourceSearcher:
                 source_errors={"config": "no_search_sources_configured"},
             )
 
-        raw = await asyncio.gather(*(self._call_one(s, query) for s in self.searchers), return_exceptions=True)
-        source_counts: dict[str, int] = {}
-        source_errors: dict[str, str] = {}
-        buckets: list[list[SearchResult]] = []
-
-        for i, item in enumerate(raw):
-            src_name = getattr(self.searchers[i], "name", f"source_{i + 1}")
-            if isinstance(item, Exception):
-                source_counts[src_name] = 0
-                source_errors[src_name] = f"{type(item).__name__}: {item}"
-                buckets.append([])
-                continue
-            rows, err = item
-            source_counts[src_name] = len(rows)
-            if err:
-                source_errors[src_name] = err
-            tagged = [
-                SearchResult(
-                    title=r.title,
-                    url=r.url,
-                    snippet=r.snippet,
-                    source=r.source or src_name,
+        async def _run_group(group: list[AsyncSearcher]) -> tuple[list[list[SearchResult]], dict[str, int], dict[str, str]]:
+            raw = await asyncio.gather(*(self._call_one(s, query) for s in group), return_exceptions=True)
+            sc: dict[str, int] = {}
+            se: dict[str, str] = {}
+            bkts: list[list[SearchResult]] = []
+            for i, item in enumerate(raw):
+                src_name = getattr(group[i], "name", f"source_{i + 1}")
+                if isinstance(item, Exception):
+                    sc[src_name] = 0
+                    se[src_name] = f"{type(item).__name__}: {item}"
+                    bkts.append([])
+                    continue
+                rows, err = item
+                sc[src_name] = len(rows)
+                if err:
+                    se[src_name] = err
+                bkts.append(
+                    [
+                        SearchResult(
+                            title=r.title,
+                            url=r.url,
+                            snippet=r.snippet,
+                            source=r.source or src_name,
+                        )
+                        for r in rows
+                    ]
                 )
-                for r in rows
-            ]
-            buckets.append(tagged)
+            return bkts, sc, se
 
+        def _merge_into(merged_list: list[SearchResult], seen_set: set[str], bkts: list[list[SearchResult]]) -> None:
+            cursor = 0
+            while len(merged_list) < self.max_results:
+                progressed = False
+                for bucket in bkts:
+                    if cursor >= len(bucket):
+                        continue
+                    row = bucket[cursor]
+                    norm = self._normalize_url(row.url)
+                    if norm and norm not in seen_set:
+                        seen_set.add(norm)
+                        merged_list.append(row)
+                        progressed = True
+                        if len(merged_list) >= self.max_results:
+                            break
+                if not progressed:
+                    break
+                cursor += 1
+
+        buckets, source_counts, source_errors = await _run_group(self.searchers)
         merged: list[SearchResult] = []
         seen: set[str] = set()
-        cursor = 0
-        while len(merged) < self.max_results:
-            progressed = False
-            for bucket in buckets:
-                if cursor >= len(bucket):
-                    continue
-                row = bucket[cursor]
-                norm = self._normalize_url(row.url)
-                if norm and norm not in seen:
-                    seen.add(norm)
-                    merged.append(row)
-                    progressed = True
-                    if len(merged) >= self.max_results:
-                        break
-            if not progressed:
-                break
-            cursor += 1
+        _merge_into(merged, seen, buckets)
+
+        total_called = len(self.searchers)
+        # P1：仅当主力源全部失败或去重结果不足 fallback_min_results 时，才按需触发免费兜底源
+        if self.fallback_searchers and len(merged) < self.fallback_min_results:
+            fb_bkts, fb_sc, fb_se = await _run_group(self.fallback_searchers)
+            source_counts.update(fb_sc)
+            source_errors.update(fb_se)
+            _merge_into(merged, seen, fb_bkts)
+            total_called += len(self.fallback_searchers)
 
         if merged:
             empty_reason = "ok"
-        elif len(source_errors) == len(self.searchers):
+        elif len(source_errors) == total_called:
             empty_reason = "all_sources_failed"
         elif source_errors:
             empty_reason = "partial_failure_empty"
@@ -501,7 +524,8 @@ class MultiSourceSearcher:
 
 def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
     specs = [x.strip().lower() for x in cfg.search_sources.split(",") if x.strip()]
-    searchers: list[AsyncSearcher] = []
+    primaries: list[AsyncSearcher] = []
+    fallbacks: list[AsyncSearcher] = []
     serper_key = os.getenv("SERPER_API_KEY", "").strip()
     iqs_key = os.getenv("IQS_API_KEY", "").strip()
     bocha_key = os.getenv("BOCHA_API_KEY", "").strip()
@@ -510,7 +534,7 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
 
     for spec in specs:
         if spec in ("serper", "google") and serper_key:
-            searchers.append(
+            primaries.append(
                 SerperSearcher(
                     api_key=serper_key,
                     max_results=cfg.per_source_results,
@@ -519,7 +543,7 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
                 )
             )
         elif spec in ("iqs", "aliyun_iqs", "aliyun-iqs") and iqs_key:
-            searchers.append(
+            primaries.append(
                 AliyunIQSSearcher(
                     api_key=iqs_key,
                     base_url=os.getenv("IQS_BASE_URL", "https://cloud-iqs.aliyuncs.com").strip(),
@@ -530,9 +554,9 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
                 )
             )
         elif spec == "bocha" and bocha_key:
-            searchers.append(BochaSearcher(api_key=bocha_key, max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
+            primaries.append(BochaSearcher(api_key=bocha_key, max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
         elif spec == "tavily" and tavily_key:
-            searchers.append(
+            primaries.append(
                 TavilySearcher(
                     api_key=tavily_key,
                     max_results=cfg.per_source_results,
@@ -541,7 +565,7 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
                 )
             )
         elif spec == "exa" and exa_key:
-            searchers.append(
+            primaries.append(
                 ExaSearcher(
                     api_key=exa_key,
                     max_results=cfg.per_source_results,
@@ -550,11 +574,19 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
                 )
             )
         elif spec in ("duckduckgo", "ddg"):
-            searchers.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
+            fallbacks.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
         elif spec in ("wikipedia", "wiki"):
-            searchers.append(WikipediaSearcher(max_results=min(cfg.per_source_results, 10), timeout_s=min(cfg.search_timeout_s, 15.0)))
+            fallbacks.append(WikipediaSearcher(max_results=min(cfg.per_source_results, 10), timeout_s=min(cfg.search_timeout_s, 15.0)))
 
-    if not searchers:
-        searchers.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
-    max_results = max(cfg.max_results, cfg.per_source_results * len(searchers))
-    return MultiSourceSearcher(searchers=searchers, max_results=max_results)
+    if primaries:
+        max_results = max(cfg.max_results, cfg.per_source_results * len(primaries))
+        return MultiSourceSearcher(
+            searchers=primaries,
+            fallback_searchers=fallbacks,
+            fallback_min_results=max(1, int(os.getenv("FALLBACK_MIN_RESULTS", "3"))),
+            max_results=max_results,
+        )
+    if not fallbacks:
+        fallbacks.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
+    max_results = max(cfg.max_results, cfg.per_source_results * len(fallbacks))
+    return MultiSourceSearcher(searchers=fallbacks, max_results=max_results)

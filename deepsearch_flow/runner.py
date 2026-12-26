@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .config import FlowConfig, build_chat_llm
-from .evaluator import classify_failure, load_validation_set, quasi_exact_match
+from .evaluator import classify_failure, judge_semantic_match, load_validation_set, normalized_answer_match, quasi_exact_match
 from .events import TraceEmitter, utc_now_iso
 from .graph import build_flow_runtime, restore_state_from_checkpoint
 from .schemas import RunSummary, TokenTotals
@@ -167,6 +167,17 @@ async def execute_run(
         summary.tokens = tokens
         if ground_truth:
             summary.exact_match = quasi_exact_match(summary.final_answer, ground_truth)
+            summary.normalized_match = normalized_answer_match(summary.final_answer, ground_truth)
+            if summary.exact_match or summary.normalized_match:
+                summary.semantic_match = True
+            else:
+                summary.semantic_match = await judge_semantic_match(
+                    flash_model,
+                    question=question,
+                    pred=summary.final_answer,
+                    ground_truth=ground_truth,
+                    token_sink=tokens.add,
+                )
         summary.citation_ok = citations.has_valid_citations(summary.citation_ids)
         summary.failure_category = classify_failure(summary=summary, citations=citations)
     except asyncio.CancelledError:

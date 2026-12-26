@@ -192,6 +192,17 @@ def test_evidence_chain_gate():
     )
     assert ok_good is True and not issues_good
 
+    # P0: 禁止缩水/改写只读 hard_constraints 清单偷渡过关
+    ok_shrunk, issues_shrunk, norm_shrunk = validate_evidence_chain(
+        constraint_checklist=[{"constraint": "A", "status": "verified", "evidence": "e", "citation_id": "C1"}],
+        citation_ids=["C1"],
+        citations=reg,
+        required_constraints=["约束A原始完整表述", "约束B必须核验的最终目标"],
+    )
+    assert ok_shrunk is False
+    assert len(issues_shrunk) == 2 and any("遗漏只读硬约束" in x for x in issues_shrunk)
+    assert any(x["status"] == "unverified" and x["constraint"] == "约束B必须核验的最终目标" for x in norm_shrunk)
+
 
 async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path: Path):
     cfg = FlowConfig(

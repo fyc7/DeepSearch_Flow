@@ -280,6 +280,7 @@ function renderRunHeader() {
   const liveElapsed = m.elapsed_ms || liveSnap?.elapsed_ms || 0;
 
   const em = m.exact_match === true ? `<span class="badge b-ok">EM 匹配 ✓</span>`
+    : m.semantic_match === true ? `<span class="badge b-ok" title="归一化或语义等效匹配（严格 EM 未中）">语义匹配 ✓</span>`
     : m.exact_match === false ? `<span class="badge b-err">EM 不符 ✗</span>` : "";
   const chain = m.chain_complete === true
     ? `<span class="badge b-ok">证据链闭环 ✓</span>`

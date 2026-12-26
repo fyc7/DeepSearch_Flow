@@ -100,7 +100,7 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 4. **证据链完备性门禁（硬约束）**：
    - 注意 `source_errors`：若是搜索源报错导致 0 条，换词重试，不当作“不存在”。
    - 绝不再向子代理派发已出现在「已证伪死胡同清单」里的方向/关键词组合。
-   - 调用 `submit_answer` 时**必须提供 `constraint_checklist`**，逐条标明每个硬约束的 `status="verified"` 及真实存在的 `citation_id`。
+   - 调用 `submit_answer` 时**必须提供 `constraint_checklist`**，**1:1 原样完整列出下方只读 `hard_constraints` 的每一条**（严禁删减、合并或自行改写成更短的清单），逐条标明 `status="verified"` 及真实存在的 `citation_id`。
    - 任何约束未拿到直接原文实证（或引用 ID 无效）都会被代码硬拦截退回，严禁把不匹配的实体硬凑在一起！
 
 {skill_index}
@@ -135,7 +135,7 @@ FINALIZE_PROMPT = """当前搜索已收口（可能因预算熔断）。请严�
 {citations_text}
 
 规则：
-1) 逐条填写 `constraint_checklist`：只有能在上方引用清单中找到直接原文支撑的硬约束才能标 `"verified"` 并填入真实 `citation_id`；缺少直接证据的一律老实标 `"unverified"`，严禁硬凑！
+1) **原样逐条**填写 `constraint_checklist`，必须 1:1 完整覆盖上方「原题硬约束清单」的每一条（严禁删减、合并或改写）！只有能在上方引用清单中找到直接原文支撑的硬约束才能标 `"verified"` 并填入真实 `citation_id`；缺少直接证据的一律老实标 `"unverified"`，严禁硬凑！
 2) `final_answer` 给出当前最符合已证实约束的极简短答案（若证据严重不足可留空）。
 3) `rationale` 明确分开说明“已证实的部分”与“尚未闭环的缺口”。
 严格只输出 JSON：
@@ -169,14 +169,19 @@ def _parse_json_dict(raw: str) -> Optional[dict]:
         return None
 
 
+def _norm_constraint_key(text: str) -> str:
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())
+
+
 def validate_evidence_chain(
     *,
     constraint_checklist: list[dict[str, Any]],
     citation_ids: list[str],
     citations: CitationRegistry,
     min_constraints: int = 1,
+    required_constraints: Optional[list[str]] = None,
 ) -> tuple[bool, list[str], list[dict[str, Any]]]:
-    """代码级证据链完备性门禁：不信口头声明，逐条校验状态与真实引用 ID。"""
+    """代码级证据链完备性门禁：不信口头声明，逐条校验状态、真实引用 ID 与只读 hard_constraints 1:1 覆盖。"""
     normalized: list[dict[str, Any]] = []
     issues: list[str] = []
     valid_ids = {r.id.upper() for r in citations.all_records() if r.url.startswith(("http://", "https://")) and r.quote}
@@ -198,7 +203,41 @@ def validate_evidence_chain(
             issues.append(f"约束「{item.constraint[:30]}」尚未证实（unverified）")
         normalized.append(item.model_dump())
 
-    if len(normalized) < max(1, min_constraints):
+    # P0：强制 1:1 覆盖只读 hard_constraints（禁止模型缩水/改写/偷换清单绕过门禁）
+    req_list = [str(x).strip() for x in (required_constraints or []) if str(x).strip()]
+    if req_list:
+        used_idx: set[int] = set()
+        for rc in req_list:
+            rc_key = _norm_constraint_key(rc)
+            if not rc_key:
+                continue
+            hit_idx: Optional[int] = None
+            for i, item in enumerate(normalized):
+                if i in used_idx:
+                    continue
+                it_key = _norm_constraint_key(item["constraint"])
+                if not it_key:
+                    continue
+                if it_key == rc_key:
+                    hit_idx = i
+                    break
+                # 兼容极小标点/前缀微差（覆盖率 ≥ 0.85），但绝不允许删减/改写成另一条短句
+                if (rc_key in it_key or it_key in rc_key) and (min(len(rc_key), len(it_key)) / max(len(rc_key), len(it_key))) >= 0.85:
+                    hit_idx = i
+                    break
+            if hit_idx is None:
+                issues.append(f"遗漏只读硬约束未原样核对：「{rc[:36]}」")
+                normalized.append(
+                    ConstraintCheck(
+                        constraint=rc,
+                        status="unverified",
+                        evidence="提交清单遗漏该只读硬约束（门禁拦截）",
+                        citation_id="",
+                    ).model_dump()
+                )
+            else:
+                used_idx.add(hit_idx)
+    elif len(normalized) < max(1, min_constraints):
         issues.append(f"constraint_checklist 条数不足（当前 {len(normalized)}，至少需覆盖 {min_constraints} 条硬约束）")
 
     if not citations.has_valid_citations(citation_ids):
@@ -682,12 +721,14 @@ def build_flow_runtime(
                 cand_rat = str(args.get("rationale") or "").strip()
                 cand_cids = [str(c).strip() for c in (args.get("citation_ids") or []) if str(c).strip()]
                 cand_checks = args.get("constraint_checklist") or []
-                min_c = min(len(brief_dict.get("hard_constraints") or []), 2) or 1
+                hard_c = brief_dict.get("hard_constraints") or []
+                min_c = min(len(hard_c), 2) or 1
                 is_complete, issues, norm_checks = validate_evidence_chain(
                     constraint_checklist=cand_checks,
                     citation_ids=cand_cids,
                     citations=citations,
                     min_constraints=min_c,
+                    required_constraints=hard_c,
                 )
                 has_budget, _ = budget.check()
                 if not is_complete and has_budget:
@@ -1046,6 +1087,7 @@ def build_flow_runtime(
             citation_ids=cids,
             citations=citations,
             min_constraints=min_c,
+            required_constraints=hard_constraints,
         )
         emitter.emit(
             "node_end",
