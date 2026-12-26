@@ -54,12 +54,14 @@
       </div>
       <div class="trace-toolbar hidden" id="trace-toolbar">
         <div class="trace-filter">
-          <button class="pill-filter active" data-filter="all">全部事件</button>
-          <button class="pill-filter" data-filter="subagent">子代理</button>
-          <button class="pill-filter" data-filter="retrieval">搜索/重排</button>
-          <button class="pill-filter" data-filter="guardrail">护栏/报错</button>
+          <button class="pill-filter active" data-filter="key">关键主线</button>
+          <button class="pill-filter" data-filter="all">全部展开</button>
+          <button class="pill-filter" data-filter="guardrail">护栏/修订/报错</button>
         </div>
-        <span class="trace-meta" id="trace-count">0 个事件</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button class="pill-filter" id="btn-toggle-expand">展开全部子代理</button>
+          <span class="trace-meta" id="trace-count">0 个节点</span>
+        </div>
       </div>
       <div class="pane-body trace-list" id="trace-list"></div>
     </section>

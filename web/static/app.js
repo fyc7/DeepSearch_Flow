@@ -1,10 +1,11 @@
-// DeepSearch_Flow · 极简三栏 Trace 工作台（零构建原生 JS + SSE）
+// DeepSearch_Flow v0.2.0 · 极简三栏 Trace 工作台（默认关键主线 + 点击向下展开子代理细节）
 const state = {
   overview: null,
   selectedRunId: "",
   detail: null,
   selectedSeq: null,
-  filter: "all",
+  filter: "key", // key | all | guardrail
+  expandedGroups: new Set(),
   leftTab: "runs",
   rightTab: "detail",
   sse: null,
@@ -45,6 +46,13 @@ function statusBadge(status) {
     error: ["b-err", "错误"],
     empty: ["b-muted", "0条"],
     muted: ["b-muted", "存档"],
+    timed_out: ["b-warn", "超时隔离"],
+    no_evidence: ["b-muted", "无证据"],
+    budget_blocked: ["b-warn", "熔断"],
+    supported: ["b-ok", "已证实"],
+    rejected: ["b-err", "已否决"],
+    insufficient: ["b-muted", "缺证据"],
+    premise_conflict: ["b-warn", "前提冲突"],
   };
   const [cls, label] = map[status] || ["b-muted", status || "—"];
   return `<span class="badge ${cls}">${esc(label)}</span>`;
@@ -108,18 +116,21 @@ function renderLeftRuns() {
     .map((r) => {
       const em = r.exact_match === true ? `<span class="badge b-ok">EM ✓</span>`
         : r.exact_match === false ? `<span class="badge b-err">EM ✗</span>` : "";
+      const chain = r.chain_complete === true ? `<span class="badge b-ok">链完整</span>`
+        : r.chain_complete === false ? `<span class="badge b-warn">断链</span>` : "";
       const resumeTag = r.parent_run_id ? `<span class="badge b-muted">续跑</span>` : "";
       const active = r.run_id === state.selectedRunId ? "active" : "";
       return `
         <div class="run-card ${active}" data-run-id="${esc(r.run_id)}">
           <div class="run-card-top">
             <span class="run-card-id">${esc(r.question_id || "custom")} ${resumeTag}</span>
-            <span>${em} ${statusBadge(r.status)}</span>
+            <span>${em} ${chain} ${statusBadge(r.status)}</span>
           </div>
           <div class="run-card-q">${esc(r.question)}</div>
           <div class="run-card-meta">
             <span>${fmtMs(r.elapsed_ms)}</span>
             <span>${fmtTok(r.tokens?.total_tokens)} tok</span>
+            <span>v${r.brief_version || 1}</span>
             <span>${r.subagent_runs || 0} sub</span>
             ${r.source_error_events ? `<span style="color:var(--warn)">⚠${r.source_error_events}</span>` : ""}
           </div>
@@ -164,7 +175,7 @@ function renderLeftMatrix() {
       })
       .join("")}
     <div class="baseline-note">
-      旧基线对照（DeepSearch_Agent/runs 只读）：检测到 <strong>${baseRuns}</strong> 条历史记录元数据。缺失字段不作补造，后续跑满 11 题可在此直接横比。
+      旧基线对照（DeepSearch_Agent/runs 只读）：检测到 <strong>${baseRuns}</strong> 条历史记录元数据。
     </div>
   `;
   el.querySelectorAll(".matrix-row").forEach((row) => {
@@ -178,6 +189,7 @@ function renderLeftMatrix() {
 async function selectRun(runId) {
   state.selectedRunId = runId;
   state.selectedSeq = null;
+  state.expandedGroups.clear();
   if (state.sse) {
     state.sse.close();
     state.sse = null;
@@ -229,8 +241,22 @@ function renderRunHeader() {
   const m = d.meta;
   const em = m.exact_match === true ? `<span class="badge b-ok">EM 匹配 ✓</span>`
     : m.exact_match === false ? `<span class="badge b-err">EM 不符 ✗</span>` : "";
+  const chain = m.chain_complete === true
+    ? `<span class="badge b-ok">证据链闭环 ✓</span>`
+    : m.chain_complete === false
+    ? `<span class="badge b-warn">证据链存在断链 ⚠</span>`
+    : "";
   const cit = m.citation_ok ? `<span class="badge b-ok">引用可核验</span>` : `<span class="badge b-muted">引用待核</span>`;
   const gt = m.ground_truth ? `<span style="color:var(--text-muted);font-size:12px;">参考答案：<code>${esc(m.ground_truth)}</code></span>` : "";
+
+  const checklistHtml = (m.constraint_checklist || []).length
+    ? `<div class="checklist-strip">${m.constraint_checklist.map((c) => {
+        const ok = c.status === "verified";
+        const cid = c.citation_id ? ` [${esc(c.citation_id)}]` : "";
+        return `<span class="chk-pill ${ok ? "ok" : "no"}" title="${esc(c.evidence)}">${ok ? "✓" : "✗"} ${esc((c.constraint || "").slice(0, 26))}${cid}</span>`;
+      }).join("")}</div>`
+    : "";
+
   hdr.innerHTML = `
     <div class="rh-top">
       <p class="rh-q"><strong>${esc(m.question_id || "custom")}</strong> · ${esc(m.question)}</p>
@@ -238,71 +264,256 @@ function renderRunHeader() {
     </div>
     <div class="rh-answer-bar">
       <span>最终答案：<strong>${esc(m.final_answer || "（运行中/暂无）")}</strong></span>
-      ${em} ${cit} ${gt}
+      ${em} ${chain} ${cit} ${gt}
     </div>
+    ${checklistHtml}
     <div class="rh-stats">
       <span>耗时 ${fmtMs(m.elapsed_ms)}</span>
-      <span>Tokens ${fmtTok(m.tokens?.total_tokens)} (in ${fmtTok(m.tokens?.input_tokens)} / out ${fmtTok(m.tokens?.output_tokens)})</span>
-      <span>Lead ${m.lead_steps || 0} 步</span>
+      <span>Tokens ${fmtTok(m.tokens?.total_tokens)}</span>
+      <span>简报 v${m.brief_version || 1}${m.committed_revisions ? ` (写回${m.committed_revisions}次)` : ""}</span>
+      <span>Lead ${m.lead_steps || 0} 轮</span>
       <span>子代理 ${m.subagent_runs || 0} 次</span>
-      <span>Dangling修复 ${m.dangling_repairs || 0}</span>
       <span>搜索报错 ${m.source_error_events || 0}</span>
       ${m.resumed_from_step ? `<span>续跑自 ${esc(m.resumed_from_step)}</span>` : ""}
     </div>
   `;
 }
 
-function matchFilter(ev) {
-  const f = state.filter;
-  if (f === "all") return true;
-  if (f === "subagent") return ev.type.startsWith("subagent") || ev.agent.includes(":");
-  if (f === "retrieval") return ["search_batch", "rerank", "fetch_compress", "fetch"].includes(ev.type);
-  if (f === "guardrail") return ev.type.startsWith("middleware") || ev.status === "warn" || ev.status === "error";
-  return true;
+// ── 将原始事件流归并成“关键节点主线 + 可折叠子代理隔间” ──
+function buildTimelineNodes(events) {
+  const nodes = [];
+  const subGroups = new Map(); // agentLabel -> group node
+
+  for (const ev of events) {
+    const t = ev.type;
+    const d = ev.data || {};
+    const ag = ev.agent || "lead";
+
+    // 子代理隔间：折叠成 1 条主线卡片，内部搜索/重排/抓取/技能全归入 children
+    if (t === "subagent_start") {
+      const grp = {
+        kind: "subagent",
+        id: ag,
+        seq: ev.seq,
+        agent: ag,
+        title: `${d.agent_type || "subagent"} (${d.context_mode || "isolated"})${d.draft_id ? ` · 副本 ${d.draft_id}` : ""}：${(d.instruction || "").slice(0, 48)}`,
+        subline: "运行中…",
+        status: "running",
+        verdict: null,
+        offset_ms: ev.offset_ms || 0,
+        elapsed_ms: null,
+        children: [],
+        endSeq: ev.seq,
+      };
+      subGroups.set(ag, grp);
+      nodes.push(grp);
+      continue;
+    }
+
+    if (t === "subagent_end" && subGroups.has(ag)) {
+      const grp = subGroups.get(ag);
+      grp.status = d.status || ev.status;
+      grp.verdict = d.verdict || null;
+      grp.elapsed_ms = ev.elapsed_ms;
+      grp.offset_ms = ev.offset_ms || grp.offset_ms;
+      grp.endSeq = ev.seq;
+      const cands = (d.candidates || []).slice(0, 3).join("、");
+      const cids = (d.citation_ids || []).length;
+      const errs = Object.keys(d.source_errors || {}).length;
+      const parts = [];
+      if (d.summary) parts.push(d.summary.slice(0, 68));
+      else if (cands) parts.push(`候选: ${cands}`);
+      if (cids) parts.push(`${cids}条引用`);
+      if (errs) parts.push(`⚠${errs}次源报错`);
+      grp.subline = parts.join(" · ") || "已完成";
+      continue;
+    }
+
+    // 属于某子代理的内部子事件 → 收进该隔间 children（点击才展开）
+    if (ag.includes(":") && subGroups.has(ag)) {
+      subGroups.get(ag).children.push(ev);
+      continue;
+    }
+
+    // 主线关键节点
+    const isKey = [
+      "node_end",
+      "lead_turn",
+      "brief_draft_proposed",
+      "brief_committed",
+      "brief_discarded",
+      "middleware_block",
+      "middleware_summarize",
+      "middleware_repair",
+      "checkpoint_restored",
+      "skill_load",
+    ].includes(t);
+
+    if (isKey) {
+      let subline = "";
+      if (t === "node_end" && ev.span_id === "brief_plan") {
+        subline = `硬约束 ${(d.hard_constraints || []).length} 条 · 初始假设 ${(d.plan_steps || []).length} 步`;
+      } else if (t === "lead_turn") {
+        const calls = (d.tool_calls || []).map((c) => {
+          const a = c.args || {};
+          if (c.name === "task") return `${a.agent_type || "sub"}${a.draft_id ? `[${a.draft_id}]` : ""}: ${(a.instruction || "").slice(0, 26)}`;
+          if (c.name === "propose_brief_draft") return `质疑: ${(a.new_hypothesis || "").slice(0, 28)}`;
+          if (c.name === "commit_brief_draft") return `写回副本 ${a.draft_id}`;
+          if (c.name === "submit_answer") return `交卷: ${a.final_answer || ""}`;
+          return c.name;
+        });
+        subline = calls.join(" ｜ ") || (d.content || "").slice(0, 70);
+      } else if (t === "node_end" && ev.span_id === "finalize") {
+        subline = (d.rationale || "").slice(0, 80);
+      } else if (t === "brief_draft_proposed") {
+        subline = `质疑「${(d.target_assumption || "").slice(0, 28)}」→「${(d.new_hypothesis || "").slice(0, 32)}」`;
+      } else if (t === "brief_committed") {
+        subline = `已写回主简报 v${d.brief_version}（引用 ${(d.draft?.evidence_cids || []).join(",")}）`;
+      } else if (t === "middleware_block") {
+        subline = (d.issues ? d.issues.join("；") : d.reason || "").slice(0, 80);
+      }
+      nodes.push({
+        kind: "key",
+        id: `ev_${ev.seq}`,
+        seq: ev.seq,
+        endSeq: ev.seq,
+        agent: ag,
+        type: t,
+        title: ev.title,
+        subline,
+        status: ev.status,
+        offset_ms: ev.offset_ms || 0,
+        elapsed_ms: ev.elapsed_ms,
+        children: [],
+      });
+    }
+  }
+  return nodes;
 }
 
 function renderTraceList() {
   const el = $("trace-list");
   const d = state.detail;
   if (!d) { el.innerHTML = ""; return; }
-  const events = (d.events || []).filter(matchFilter);
-  $("trace-count").textContent = `${events.length} 个事件`;
-  if (!events.length) {
-    el.innerHTML = `<div class="muted-empty" style="text-align:center;">当前筛选条件下暂无事件</div>`;
+  const allEvents = d.events || [];
+  const maxOffset = Math.max(100, ...allEvents.map((e) => (e.offset_ms || 0) + (e.elapsed_ms || 0)));
+
+  // 护栏/修订/报错筛选：直接扁平列相关事件
+  if (state.filter === "guardrail") {
+    const filtered = allEvents.filter(
+      (e) =>
+        e.type.startsWith("middleware") ||
+        e.type.startsWith("brief_") ||
+        e.status === "warn" ||
+        e.status === "error" ||
+        (e.type === "search_batch" && e.data?.source_errors && Object.keys(e.data.source_errors).length)
+    );
+    $("trace-count").textContent = `${filtered.length} 条护栏/修订/报错`;
+    el.innerHTML = filtered.length
+      ? filtered.map((ev) => renderFlatRow(ev, maxOffset, false)).join("")
+      : `<div class="muted-empty" style="text-align:center;">暂无护栏拦截、简报修订或报错记录</div>`;
+    bindRowClicks(el);
     return;
   }
-  const maxOffset = Math.max(100, ...d.events.map((e) => (e.offset_ms || 0) + (e.elapsed_ms || 0)));
 
-  el.innerHTML = events
-    .map((ev) => {
-      const dur = Math.max(0, ev.elapsed_ms || 0);
-      const endOff = ev.offset_ms || 0;
-      const startOff = Math.max(0, endOff - dur);
-      const leftPct = Math.min(96, (startOff / maxOffset) * 100);
-      const widthPct = Math.max(2, (dur / maxOffset) * 100);
-      const barCls = ev.status === "error" ? "error"
-        : ev.status === "warn" ? "warn"
-        : ev.agent.startsWith("explorer") ? "explorer"
-        : ev.agent.startsWith("verifier") ? "verifier"
-        : "lead";
-      const nested = ev.agent.includes(":") || ["rerank", "search_batch", "fetch_compress", "fetch", "skill_load"].includes(ev.type);
-      const active = ev.seq === state.selectedSeq ? "active" : "";
-      return `
-        <div class="trace-row ${nested ? "nested" : ""} ${active}" data-seq="${ev.seq}">
+  const nodes = buildTimelineNodes(allEvents);
+  const expandAll = state.filter === "all";
+  $("trace-count").textContent = `${nodes.length} 个关键节点（共 ${allEvents.length} 条明细）`;
+  if (!nodes.length) {
+    el.innerHTML = `<div class="muted-empty" style="text-align:center;">等待首个关键节点…</div>`;
+    return;
+  }
+
+  const parts = [];
+  for (const node of nodes) {
+    const dur = Math.max(0, node.elapsed_ms || 0);
+    const startOff = Math.max(0, (node.offset_ms || 0) - dur);
+    const leftPct = Math.min(96, (startOff / maxOffset) * 100);
+    const widthPct = Math.max(2, (dur / maxOffset) * 100);
+    const barCls = node.status === "error" ? "error"
+      : ["warn", "timed_out", "budget_blocked"].includes(node.status) ? "warn"
+      : node.agent.startsWith("explorer") ? "explorer"
+      : node.agent.startsWith("verifier") ? "verifier"
+      : "lead";
+
+    const hasChildren = node.children && node.children.length > 0;
+    const isExpanded = hasChildren && (expandAll || state.expandedGroups.has(node.id));
+    const isActive = state.selectedSeq === node.endSeq || state.selectedSeq === node.seq;
+    const caret = hasChildren
+      ? `<button class="caret-btn" data-toggle-group="${esc(node.id)}" title="展开/折叠内部步骤">${isExpanded ? "▾" : "▸"}</button>`
+      : `<span style="width:18px;display:inline-block;flex-shrink:0;"></span>`;
+    const childCount = hasChildren ? `<span class="badge b-muted">${node.children.length}步</span>` : "";
+    const verdictBadge = node.verdict ? statusBadge(node.verdict) : "";
+    const stBadge = node.kind === "subagent" ? statusBadge(node.status) : "";
+
+    parts.push(`
+      <div class="trace-row key-group ${isActive ? "active" : ""}" data-seq="${node.endSeq}" data-group-id="${hasChildren ? esc(node.id) : ""}">
+        <div style="min-width:0;">
           <div class="trace-title-cell">
-            ${agentBadge(ev.agent)}
-            <span class="trace-title" title="${esc(ev.title)}">${esc(ev.title)}</span>
+            ${caret}
+            ${agentBadge(node.agent)}
+            <span class="trace-title" style="font-weight:500;" title="${esc(node.title)}">${esc(node.title)}</span>
+            ${stBadge} ${verdictBadge} ${childCount}
           </div>
-          <div class="wf-track">
-            <div class="wf-bar ${barCls}" style="left:${leftPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div>
-          </div>
-          <div class="wf-ms">${fmtMs(ev.elapsed_ms)}</div>
+          ${node.subline ? `<div class="trace-subline" style="padding-left:25px;" title="${esc(node.subline)}">${esc(node.subline)}</div>` : ""}
         </div>
-      `;
-    })
-    .join("");
+        <div class="wf-track">
+          <div class="wf-bar ${barCls}" style="left:${leftPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div>
+        </div>
+        <div class="wf-ms">${fmtMs(node.elapsed_ms)}</div>
+      </div>
+    `);
+
+    if (isExpanded) {
+      parts.push(`<div class="child-stack">${node.children.map((ch) => renderFlatRow(ch, maxOffset, true)).join("")}</div>`);
+    }
+  }
+  el.innerHTML = parts.join("");
+  bindRowClicks(el);
+}
+
+function renderFlatRow(ev, maxOffset, nested) {
+  const dur = Math.max(0, ev.elapsed_ms || 0);
+  const startOff = Math.max(0, (ev.offset_ms || 0) - dur);
+  const leftPct = Math.min(96, (startOff / maxOffset) * 100);
+  const widthPct = Math.max(2, (dur / maxOffset) * 100);
+  const barCls = ev.status === "error" ? "error"
+    : ev.status === "warn" ? "warn"
+    : ev.agent.startsWith("explorer") ? "explorer"
+    : ev.agent.startsWith("verifier") ? "verifier"
+    : "lead";
+  const active = ev.seq === state.selectedSeq ? "active" : "";
+  return `
+    <div class="trace-row ${nested ? "nested" : ""} ${active}" data-seq="${ev.seq}">
+      <div class="trace-title-cell">
+        ${statusBadge(ev.status)}
+        <span class="trace-title" title="${esc(ev.title)}">${esc(ev.title)}</span>
+      </div>
+      <div class="wf-track">
+        <div class="wf-bar ${barCls}" style="left:${leftPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div>
+      </div>
+      <div class="wf-ms">${fmtMs(ev.elapsed_ms)}</div>
+    </div>
+  `;
+}
+
+function bindRowClicks(el) {
+  el.querySelectorAll("[data-toggle-group]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const gid = btn.dataset.toggleGroup;
+      if (state.expandedGroups.has(gid)) state.expandedGroups.delete(gid);
+      else state.expandedGroups.add(gid);
+      renderTraceList();
+    });
+  });
   el.querySelectorAll(".trace-row").forEach((row) => {
     row.addEventListener("click", () => {
+      const gid = row.dataset.groupId;
+      if (gid && state.filter === "key") {
+        if (state.expandedGroups.has(gid)) state.expandedGroups.delete(gid);
+        else state.expandedGroups.add(gid);
+      }
       state.selectedSeq = Number(row.dataset.seq);
       renderTraceList();
       renderInspector();
@@ -313,18 +524,17 @@ function renderTraceList() {
 function renderInspector() {
   const d = state.detail;
   if (!d) {
-    $("inspector-detail").innerHTML = `<div class="muted-empty">点击中间任意事件查看详情</div>`;
+    $("inspector-detail").innerHTML = `<div class="muted-empty">点击中间任意关键节点查看详情与展开明细</div>`;
     $("inspector-rerank").innerHTML = "";
     $("inspector-citations").innerHTML = "";
     $("inspector-resume").innerHTML = "";
     return;
   }
 
-  // 1. 详情
   const sel = d.events.find((e) => e.seq === state.selectedSeq) || d.events[d.events.length - 1];
   if (sel) {
     $("inspector-detail").innerHTML = `
-      <div class="sec-title">选中事件</div>
+      <div class="sec-title">选中节点</div>
       <div class="card">
         <div class="kv-grid">
           <div class="kv-k">类型</div><div class="kv-v">${esc(sel.type)}</div>
@@ -339,7 +549,6 @@ function renderInspector() {
     `;
   }
 
-  // 2. 重排与 source_errors
   const rerankEvents = d.events.filter((e) => e.type === "rerank");
   const errEvents = d.events.filter((e) => e.type === "search_batch" && e.data?.source_errors && Object.keys(e.data.source_errors).length);
   let rrHtml = "";
@@ -372,7 +581,6 @@ function renderInspector() {
   }
   $("inspector-rerank").innerHTML = rrHtml || `<div class="muted-empty">本次运行暂无重排记录或搜索源报错。</div>`;
 
-  // 3. 引用凭证
   const cits = d.citations || [];
   $("inspector-citations").innerHTML = cits.length
     ? `<div class="sec-title">可核验引用（${cits.length} 条）</div>` + cits.map((c) => `
@@ -387,7 +595,6 @@ function renderInspector() {
       `).join("")
     : `<div class="muted-empty">暂未登记引用凭证。</div>`;
 
-  // 4. 断点续跑 & 子代理隔间 & uploads 三抽屉
   const cps = d.checkpoints || [];
   const subs = d.subagents || {};
   let resHtml = `<div class="sec-title">uploads 只读抽屉</div><div class="card">${(d.uploads || []).map((f) => `<span class="chip">${esc(f)}</span>`).join(" ") || "空"}</div>`;
@@ -462,12 +669,27 @@ function wireEvents() {
       });
     });
   });
-  document.querySelectorAll(".pill-filter").forEach((btn) => {
+  document.querySelectorAll(".pill-filter[data-filter]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.filter = btn.dataset.filter;
-      document.querySelectorAll(".pill-filter").forEach((b) => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".pill-filter[data-filter]").forEach((b) => b.classList.toggle("active", b === btn));
       renderTraceList();
     });
+  });
+  $("btn-toggle-expand").addEventListener("click", () => {
+    if (!state.detail) return;
+    const nodes = buildTimelineNodes(state.detail.events || []).filter((n) => n.children && n.children.length);
+    const anyCollapsed = nodes.some((n) => !state.expandedGroups.has(n.id));
+    if (anyCollapsed) {
+      nodes.forEach((n) => state.expandedGroups.add(n.id));
+      $("btn-toggle-expand").textContent = "折叠全部子代理";
+    } else {
+      state.expandedGroups.clear();
+      $("btn-toggle-expand").textContent = "展开全部子代理";
+    }
+    state.filter = "key";
+    document.querySelectorAll(".pill-filter[data-filter]").forEach((b) => b.classList.toggle("active", b.dataset.filter === "key"));
+    renderTraceList();
   });
   $("btn-run").addEventListener("click", async () => {
     try {

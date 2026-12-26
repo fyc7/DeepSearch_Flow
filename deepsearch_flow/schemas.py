@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""核心 Pydantic 数据契约：显式区分报错/零结果、重排打分、实证别名与可核验引用。"""
+"""核心 Pydantic 数据契约：显式区分报错/零结果、重排打分、实证别名、事务式简报副本与证据链门禁。"""
 from __future__ import annotations
 
 from typing import Any, Literal, Optional
@@ -63,14 +63,35 @@ class CompressedEvidence(BaseModel):
     relevant: bool = True
 
 
+class BriefDraft(BaseModel):
+    """临时简报副本：多次尝试或出现冲突时派生，经实证验证通过才写回主简报，否则丢弃。"""
+    draft_id: str
+    target_assumption: str
+    new_hypothesis: str
+    reason: str = ""
+    status: Literal["testing", "committed", "discarded"] = "testing"
+    evidence_cids: list[str] = Field(default_factory=list)
+    resolution: str = ""
+
+
+class ConstraintCheck(BaseModel):
+    """证据链完备性门禁中的单条硬约束核对记录。"""
+    constraint: str
+    status: Literal["verified", "unverified"] = "unverified"
+    evidence: str = ""
+    citation_id: str = ""
+
+
 class ResearchBrief(BaseModel):
-    """轻量研究简报与软任务清单（混合式调度：先立靶子，执行期可随时改道）。"""
+    """带版本号的可质疑研究简报（仅当临时副本取得实证后才写回升级版本）。"""
+    version: int = 1
     core_question: str = ""
     answer_format: str = "短客观答案"
     hard_constraints: list[str] = Field(default_factory=list)
     initial_clues: list[str] = Field(default_factory=list)
     plan_steps: list[str] = Field(default_factory=list)
     done_criteria: list[str] = Field(default_factory=list)
+    revision_history: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class SubagentResult(BaseModel):
@@ -79,11 +100,12 @@ class SubagentResult(BaseModel):
     agent_type: Literal["explorer", "verifier"]
     instruction: str
     context_mode: Literal["isolated", "snapshot"] = "isolated"
+    draft_id: str = ""
     status: Literal["ok", "timed_out", "error", "no_evidence", "budget_blocked"] = "ok"
     summary: str = ""
     candidates: list[str] = Field(default_factory=list)
     aliases: dict[str, list[str]] = Field(default_factory=dict)
-    verdict: Optional[Literal["supported", "rejected", "insufficient"]] = None
+    verdict: Optional[Literal["supported", "rejected", "insufficient", "premise_conflict"]] = None
     citation_ids: list[str] = Field(default_factory=list)
     source_errors: dict[str, str] = Field(default_factory=dict)
     tool_calls: int = 0
@@ -112,6 +134,10 @@ class RunSummary(BaseModel):
     final_answer: str = ""
     rationale: str = ""
     citation_ids: list[str] = Field(default_factory=list)
+    chain_complete: Optional[bool] = None
+    constraint_checklist: list[dict[str, Any]] = Field(default_factory=list)
+    brief_version: int = 1
+    committed_revisions: int = 0
     exact_match: Optional[bool] = None
     citation_ok: Optional[bool] = None
     failure_category: str = ""

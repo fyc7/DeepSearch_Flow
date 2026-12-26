@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""DeepSearch_Flow 核心 LangGraph 主图（混合式调度）：
-START → brief_plan → lead_agent ⇄ lead_tools (并发 task() + load_skill) → finalize_answer → END
-
-设计原则：
-- Lead Agent 不直接塞进几十页网页原文，而是通过 task() 在隔离隔间里派 explorer / verifier 干活
-- 每次调用 Lead 模型前依次过洋葱中间件：BudgetGuard → Summarization → DanglingToolCall
-- 每轮结束后自动落盘分层 JSON 检查点，支持从任意步断点续跑
+"""DeepSearch_Flow 核心 LangGraph 主图（v0.2.0）：
+- 事务式临时简报副本（Copy-on-Write）：
+  * 仅在多次尝试或出现冲突后允许 propose_brief_draft 创建临时副本（支持同时质疑多个假设点）
+  * 派子代理带 draft_id 验证，拿到实证引用后才允许 commit_brief_draft 写回主简报（version+1），否则 discard_brief_draft 丢弃
+- 代码级「证据链完备性门禁」：
+  * submit_answer 必须提交逐条硬约束核对表（constraint_checklist），全部 verified 且引用 ID 真实存在才放行
+  * 预算有余时缺链直接拒收退回 Lead；预算耗尽收口时严禁硬凑，诚实标记 chain_complete=False 及断链缺口
 """
 from __future__ import annotations
 
@@ -35,7 +35,7 @@ from .middlewares import (
     maybe_summarize_messages,
     repair_dangling_tool_calls,
 )
-from .schemas import ResearchBrief, SubagentResult, TokenTotals
+from .schemas import BriefDraft, ConstraintCheck, ResearchBrief, SubagentResult, TokenTotals
 from .skills import SkillRegistry
 from .subagents import run_subagent
 from .tools.citations import CitationRegistry
@@ -45,6 +45,7 @@ from .workspace import RunWorkspace
 class FlowState(TypedDict, total=False):
     question: str
     brief: dict[str, Any]
+    brief_drafts: list[dict[str, Any]]
     messages: list[BaseMessage]
     summary_text: str
     known_aliases: dict[str, list[str]]
@@ -52,12 +53,14 @@ class FlowState(TypedDict, total=False):
     final_answer: str
     rationale: str
     citation_ids: list[str]
+    constraint_checklist: list[dict[str, Any]]
+    chain_complete: bool
     done: bool
     budget_reason: str
     lead_round: int
 
 
-BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前写一份极简“研究简报”（供后续 Lead Agent 动态调度用，不要写死不可更改的流程）。
+BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前写一份极简“初始研究简报”（其中的每条拆解均视为**可被下游实证推翻的初始假设**，避免过早把宽泛描述窄化成单一特例）。
 
 问题：{question}
 
@@ -65,29 +68,36 @@ BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前写�
 {{
   "core_question": "一句话重述最终要找什么",
   "answer_format": "短客观答案格式要求",
-  "hard_constraints": ["硬约束1", "硬约束2"],
+  "hard_constraints": ["硬约束1（忠实保留原题表述，不私自窄化）", "硬约束2"],
   "initial_clues": ["已知突破口线索1", "线索2"],
-  "plan_steps": ["软步骤1（如确认实体A）", "软步骤2", "软步骤3"],
-  "done_criteria": ["什么证据齐了才能交卷"]
+  "plan_steps": ["初始假设步骤1", "初始假设步骤2", "初始假设步骤3"],
+  "done_criteria": ["全部硬约束均有原文引用实证闭合"]
 }}"""
 
 LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
-你的目标是用尽可能精准、可核验的方式找到**唯一短客观答案**并附真实引用 ID。
+你的目标是用可核验的完整证据链找到**唯一短客观答案**。
 
-你的工作方式：
-1. **规划指导但不死板**：参考下方“研究简报”，执行中遇到新线索或别名差异时随时调整。
-2. **善用两类子代理（调用 `task` 工具，单轮最多并发 {max_conc} 个）**：
-   - `explorer`：宽搜、枚举候选、发现跨地区/中英文/早期译名别名。
-   - `verifier`：一次只核验一个候选或交叉关系，逐条对照硬约束并做反向别名核验。
-   - `context_mode`：一般传 `"isolated"`（把必要线索直接写进 instruction）；前序背景较长时传 `"snapshot"`（自动附精简摘要与已知别名）。
-3. **不要因为单一候选看似合理就提前停**：只要有多种可能，并发派 `verifier` 独立验证。
-4. **注意 `source_errors`**：如果子代理提示搜索源报错导致 0 条，换关键词或换语种重派，不要当作“不存在”。
-5. **交卷条件**：当且仅当核心候选经过 `verifier` 核验为 `supported` 且关键事实绑定了 `[C#]` 引用时，调用 `submit_answer` 提交极简短答案。
+你的 5 条核心工作原则：
+1. **一切中间输出均可被质疑**：研究简报只是初始假设，不是圣旨。
+2. **两类专职子代理（调用 `task`，单轮最多并发 {max_conc} 个）**：
+   - `explorer`：宽搜、枚举候选、收集跨语种/跨地区实证别名。
+   - `verifier`：当已有候选满足**多项强约束**时，**优先派 `verifier` 做反向核验**（假设它就是答案，逐条对照原题全部硬约束；若某条冲突，判断是候选错还是上游简报假设错）。
+   - `context_mode`：默认 `"isolated"`；前序背景较复杂时用 `"snapshot"`。
+3. **事务式临时简报副本（Copy-on-Write，不轻易改主简报）**：
+   - 只有在**多次尝试后（≥2 次子代理执行）或出现明确冲突（`premise_conflict` / 连续失败）**时，才调用 `propose_brief_draft` 创建一个临时副本（可对多个可疑前提分别建多个副本）。
+   - 派子代理带 `draft_id` 按临时副本查证；拿到真实引用 `[C#]` 实证后调用 `commit_brief_draft` 写回主简报（逐步推进），未证出则调用 `discard_brief_draft` 丢弃。
+4. **注意 `source_errors`**：若是搜索源报错导致 0 条，换词重试，不当作“不存在”。
+5. **证据链完备性门禁（硬约束）**：
+   - 调用 `submit_answer` 时**必须提供 `constraint_checklist`**，逐条标明每个硬约束的 `status="verified"` 及真实存在的 `citation_id`。
+   - 任何约束未拿到直接原文实证（或引用 ID 无效）都会被代码硬拦截退回，严禁把不匹配的实体硬凑在一起！
 
 {skill_index}
 
-=== 研究简报 ===
+=== 主研究简报（v{brief_version}）===
 {brief_json}
+
+=== 临时简报副本（brief_drafts）===
+{drafts_json}
 
 === 阶段摘要（summary_text）===
 {summary_text}
@@ -95,22 +105,33 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 === 已知实证别名 ===
 {aliases_json}
 
-=== 已登记引用索引（仅列 ID 与标题）===
+=== 已登记引用索引 ===
 {citation_index}"""
 
-FINALIZE_PROMPT = """请根据以下全部已收集证据与核验结果，输出最终短客观答案（不要废话）。
+FINALIZE_PROMPT = """当前搜索已收口（可能因预算熔断）。请严格基于已有真实证据给出总结，**严禁猜测编造或强行把不匹配的实体/约束凑成因果关系**！
+
 问题：{question}
 答案格式：{answer_format}
+原题硬约束清单：{constraints_json}
 阶段摘要：{summary_text}
 子代理结果汇总：{subagent_summary}
 可用引用清单：
 {citations_text}
 
 规则：
-1) 严格遵循题目要求的语言与极简短答案格式（例如只写公司名、游戏名、年份或英文名，不要写整段解释）。
-2) `citation_ids` 只填真正支撑最终答案的引用 ID（如 ["C1", "C3"]），严禁编造不存在的 ID。
+1) 逐条填写 `constraint_checklist`：只有能在上方引用清单中找到直接原文支撑的硬约束才能标 `"verified"` 并填入真实 `citation_id`；缺少直接证据的一律老实标 `"unverified"`，严禁硬凑！
+2) `final_answer` 给出当前最符合已证实约束的极简短答案（若证据严重不足可留空）。
+3) `rationale` 明确分开说明“已证实的部分”与“尚未闭环的缺口”。
 严格只输出 JSON：
-{{"final_answer": "...", "rationale": "简洁中文证据链说明", "citation_ids": ["C1"]}}"""
+{{
+  "final_answer": "...",
+  "rationale": "...",
+  "citation_ids": ["C1"],
+  "constraint_checklist": [
+    {{"constraint": "硬约束1", "status": "verified", "evidence": "依据", "citation_id": "C1"}},
+    {{"constraint": "硬约束2", "status": "unverified", "evidence": "缺少直接原文证据", "citation_id": ""}}
+  ]
+}}"""
 
 
 def _parse_json_dict(raw: str) -> Optional[dict]:
@@ -132,14 +153,89 @@ def _parse_json_dict(raw: str) -> Optional[dict]:
         return None
 
 
+def validate_evidence_chain(
+    *,
+    constraint_checklist: list[dict[str, Any]],
+    citation_ids: list[str],
+    citations: CitationRegistry,
+    min_constraints: int = 1,
+) -> tuple[bool, list[str], list[dict[str, Any]]]:
+    """代码级证据链完备性门禁：不信口头声明，逐条校验状态与真实引用 ID。"""
+    normalized: list[dict[str, Any]] = []
+    issues: list[str] = []
+    valid_ids = {r.id.upper() for r in citations.all_records() if r.url.startswith(("http://", "https://")) and r.quote}
+
+    for raw in constraint_checklist or []:
+        if not isinstance(raw, dict):
+            continue
+        item = ConstraintCheck(
+            constraint=str(raw.get("constraint") or "").strip(),
+            status="verified" if str(raw.get("status") or "").lower() == "verified" else "unverified",
+            evidence=str(raw.get("evidence") or "").strip()[:240],
+            citation_id=str(raw.get("citation_id") or "").strip().upper(),
+        )
+        if item.status == "verified":
+            if not item.citation_id or item.citation_id not in valid_ids:
+                item.status = "unverified"
+                issues.append(f"约束「{item.constraint[:30]}」缺少有效引用ID（提供的 `{item.citation_id}` 不存在）")
+        else:
+            issues.append(f"约束「{item.constraint[:30]}」尚未证实（unverified）")
+        normalized.append(item.model_dump())
+
+    if len(normalized) < max(1, min_constraints):
+        issues.append(f"constraint_checklist 条数不足（当前 {len(normalized)}，至少需覆盖 {min_constraints} 条硬约束）")
+
+    if not citations.has_valid_citations(citation_ids):
+        issues.append("顶层 citation_ids 中缺少已登记的有效引用")
+
+    return (len(issues) == 0), issues, normalized
+
+
+def can_propose_brief_draft(subagent_results: list[dict[str, Any]]) -> tuple[bool, str]:
+    """临时简报副本触发门槛：必须是多次尝试（≥2次）或已出现冲突/失败，禁止无依据随时改简报。"""
+    if len(subagent_results) >= 2:
+        return True, f"attempts={len(subagent_results)}"
+    for r in subagent_results:
+        if r.get("verdict") in ("premise_conflict", "rejected") or r.get("status") in ("timed_out", "no_evidence", "error"):
+            return True, f"conflict={r.get('verdict') or r.get('status')}"
+    return False, "当前尚未经历多次尝试（<2 次子代理执行）且无冲突反馈，暂不允许创建临时简报副本。"
+
+
 @tool("task")
 def task_schema_tool(
     agent_type: Literal["explorer", "verifier"],
     instruction: str,
     context_mode: Literal["isolated", "snapshot"] = "isolated",
     focus_entity: str = "",
+    draft_id: str = "",
 ) -> str:
-    """派生一个隔离上下文的子代理执行检索或核验。agent_type 为 explorer 或 verifier。"""
+    """派生隔离上下文的子代理执行宽搜（explorer）或反向核验（verifier）。若正在验证临时简报副本，请传入 draft_id。"""
+    return ""
+
+
+@tool("propose_brief_draft")
+def propose_brief_draft_schema_tool(
+    target_assumption: str,
+    new_hypothesis: str,
+    reason: str,
+) -> str:
+    """在多次尝试或出现前提冲突后，创建一个临时简报副本（不修改主简报），供后续派子代理验证。"""
+    return ""
+
+
+@tool("commit_brief_draft")
+def commit_brief_draft_schema_tool(
+    draft_id: str,
+    citation_ids: list[str],
+    resolution_summary: str,
+) -> str:
+    """当临时简报副本已拿到有效引用实证时，将其修订写回主简报（主简报版本+1），推进后续研究。"""
+    return ""
+
+
+@tool("discard_brief_draft")
+def discard_brief_draft_schema_tool(draft_id: str, reason: str) -> str:
+    """丢弃未获实证或被证伪的临时简报副本（主简报保持不受影响）。"""
     return ""
 
 
@@ -150,8 +246,13 @@ def load_skill_schema_tool(name: str) -> str:
 
 
 @tool("submit_answer")
-def submit_answer_schema_tool(final_answer: str, rationale: str, citation_ids: list[str]) -> str:
-    """核验通过后提交最终极简短答案、中文证据链及引用 ID 列表。"""
+def submit_answer_schema_tool(
+    final_answer: str,
+    rationale: str,
+    citation_ids: list[str],
+    constraint_checklist: list[dict[str, Any]],
+) -> str:
+    """全部硬约束均已拿到真实引用实证闭合后，提交最终极简短答案与逐条约束核对表（缺链将被代码退回）。"""
     return ""
 
 
@@ -169,6 +270,7 @@ def serialize_checkpoint_state(
         "next_node": next_node,
         "question": state.get("question", ""),
         "brief": state.get("brief") or {},
+        "brief_drafts": state.get("brief_drafts") or [],
         "messages": messages_to_dict(state.get("messages") or []),
         "summary_text": state.get("summary_text", ""),
         "known_aliases": state.get("known_aliases") or {},
@@ -176,6 +278,8 @@ def serialize_checkpoint_state(
         "final_answer": state.get("final_answer", ""),
         "rationale": state.get("rationale", ""),
         "citation_ids": state.get("citation_ids") or [],
+        "constraint_checklist": state.get("constraint_checklist") or [],
+        "chain_complete": bool(state.get("chain_complete", False)),
         "done": bool(state.get("done", False)),
         "budget_reason": state.get("budget_reason", ""),
         "lead_round": int(state.get("lead_round", 0)),
@@ -204,8 +308,20 @@ def build_flow_runtime(
     resume_from_node: str = "brief_plan",
 ):
     """组装 LangGraph 主图，并返回 (compiled_graph, metrics_dict)。"""
-    metrics: dict[str, int] = {"dangling_repairs": 0, "source_error_events": 0, "subagent_runs": 0}
-    lead_tools_schema = [task_schema_tool, load_skill_schema_tool, submit_answer_schema_tool]
+    metrics: dict[str, int] = {
+        "dangling_repairs": 0,
+        "source_error_events": 0,
+        "subagent_runs": 0,
+        "committed_revisions": 0,
+    }
+    lead_tools_schema = [
+        task_schema_tool,
+        propose_brief_draft_schema_tool,
+        commit_brief_draft_schema_tool,
+        discard_brief_draft_schema_tool,
+        load_skill_schema_tool,
+        submit_answer_schema_tool,
+    ]
     lead_with_tools = lead_llm.bind_tools(lead_tools_schema)
 
     def _add_tokens(usage: dict[str, int]) -> None:
@@ -239,26 +355,31 @@ def build_flow_runtime(
         _check_cancel()
         t0 = time.perf_counter()
         question = state["question"]
-        emitter.emit("node_start", span_id="brief_plan", agent="lead", title="生成研究简报（软任务清单）", status="running")
+        emitter.emit("node_start", span_id="brief_plan", agent="lead", title="生成初始研究简报（v1 可质疑假设）", status="running")
         resp = await lead_llm.ainvoke([HumanMessage(content=BRIEF_PROMPT.format(question=question))])
         _add_tokens(extract_token_usage(resp))
         raw = str(getattr(resp, "content", "") or "")
         parsed = _parse_json_dict(raw) or {}
         brief = ResearchBrief(
+            version=1,
             core_question=str(parsed.get("core_question") or question),
             answer_format=str(parsed.get("answer_format") or "短客观答案"),
             hard_constraints=[str(x) for x in (parsed.get("hard_constraints") or [])],
             initial_clues=[str(x) for x in (parsed.get("initial_clues") or [])],
             plan_steps=[str(x) for x in (parsed.get("plan_steps") or [])],
             done_criteria=[str(x) for x in (parsed.get("done_criteria") or [])],
+            revision_history=[],
         )
-        msgs: list[BaseMessage] = [HumanMessage(content=f"请研究并给出以下问题的唯一短客观答案：\n{question}")]
+        msgs: list[BaseMessage] = [HumanMessage(content=f"请研究并给出以下问题的唯一短客观答案（所有硬约束须有实证闭环）：\n{question}")]
         out: dict[str, Any] = {
             "brief": brief.model_dump(),
+            "brief_drafts": [],
             "messages": msgs,
             "summary_text": "",
             "known_aliases": {},
             "subagent_results": [],
+            "constraint_checklist": [],
+            "chain_complete": False,
             "lead_round": 0,
             "done": False,
         }
@@ -266,13 +387,12 @@ def build_flow_runtime(
             "node_end",
             span_id="brief_plan",
             agent="lead",
-            title="研究简报完成",
+            title="初始研究简报完成 (v1)",
             status="ok",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             data=brief.model_dump(),
         )
-        merged = {**state, **out}
-        _checkpoint("01_after_brief", merged, next_node="lead_agent")
+        _checkpoint("01_after_brief", {**state, **out}, next_node="lead_agent")
         return out
 
     async def lead_agent_node(state: FlowState) -> dict[str, Any]:
@@ -297,7 +417,6 @@ def build_flow_runtime(
         messages = list(state.get("messages") or [])
         summary_text = state.get("summary_text") or ""
 
-        # 洋葱中间件 ①：SummarizationMiddleware
         messages, summary_text, _ = await maybe_summarize_messages(
             messages,
             existing_summary=summary_text,
@@ -308,18 +427,21 @@ def build_flow_runtime(
             agent="lead",
             parent_id=span_id,
         )
-        # 洋葱中间件 ②：DanglingToolCallMiddleware
         messages, repaired = repair_dangling_tool_calls(
             messages, emitter=emitter, agent="lead", parent_id=span_id
         )
         metrics["dangling_repairs"] += repaired
 
-        cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:48]}" for c in citations.all_records()[-24:]]
+        brief_dict = state.get("brief") or {}
+        brief_ver = int(brief_dict.get("version") or 1)
+        cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
         sys_msg = SystemMessage(
             content=LEAD_SYSTEM.format(
                 max_conc=cfg.guardrails.max_subagent_concurrency,
                 skill_index=skills.render_index_prompt(),
-                brief_json=json.dumps(state.get("brief") or {}, ensure_ascii=False, indent=2),
+                brief_version=brief_ver,
+                brief_json=json.dumps(brief_dict, ensure_ascii=False, indent=2),
+                drafts_json=json.dumps(state.get("brief_drafts") or [], ensure_ascii=False, indent=2),
                 summary_text=summary_text or "（暂无）",
                 aliases_json=json.dumps(state.get("known_aliases") or {}, ensure_ascii=False),
                 citation_index="\n".join(cit_lines) or "（暂无引用）",
@@ -330,16 +452,18 @@ def build_flow_runtime(
         messages.append(resp)
 
         tcs = getattr(resp, "tool_calls", None) or []
+        tc_names = [str(tc.get("name") or "") for tc in tcs]
         emitter.emit(
             "lead_turn",
             span_id=span_id,
             parent_id="lead",
             agent="lead",
-            title=f"Lead 第 {round_no} 轮决策" + (f" · 调用 {len(tcs)} 个工具" if tcs else " · 结束循环"),
+            title=f"Lead 第 {round_no} 轮" + (f" · {', '.join(tc_names)}" if tc_names else " · 结束循环"),
             status="ok",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             data={
                 "round": round_no,
+                "brief_version": brief_ver,
                 "content": str(getattr(resp, "content", "") or "")[:1000],
                 "tool_calls": [{"name": tc.get("name"), "args": tc.get("args")} for tc in tcs],
                 "budget": budget.snapshot(),
@@ -364,7 +488,6 @@ def build_flow_runtime(
 
         round_no = int(state.get("lead_round", 1))
         span_id = f"lead_r{round_no}"
-        # 洋葱中间件 ③：SubagentLimitMiddleware（硬截断单轮并发上限）
         limited = enforce_subagent_limit(
             tcs,
             max_concurrency=cfg.guardrails.max_subagent_concurrency,
@@ -379,14 +502,19 @@ def build_flow_runtime(
         final_answer = state.get("final_answer", "")
         rationale = state.get("rationale", "")
         citation_ids = list(state.get("citation_ids") or [])
+        constraint_checklist = list(state.get("constraint_checklist") or [])
+        chain_complete = bool(state.get("chain_complete", False))
         known_aliases = {k: list(v) for k, v in (state.get("known_aliases") or {}).items()}
         sub_results = list(state.get("subagent_results") or [])
+        brief_dict = dict(state.get("brief") or {})
+        brief_drafts = [dict(d) for d in (state.get("brief_drafts") or [])]
 
-        # 先处理非 task 工具（load_skill / submit_answer）
+        # 处理非 task 工具（事务式简报副本 / 技能 / 证据链门禁交卷）
         for tc in limited.other_calls:
             name = str(tc.get("name") or "")
             tc_id = str(tc.get("id") or f"tc_{name}")
             args = tc.get("args") or {}
+
             if name == "load_skill":
                 skill_name = str(args.get("name") or "")
                 content = skills.load_skill(skill_name)
@@ -400,22 +528,207 @@ def build_flow_runtime(
                     data={"skill": skill_name, "loaded": bool(content)},
                 )
                 new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=content or f"未找到技能: {skill_name}"))
-            elif name == "submit_answer":
-                final_answer = str(args.get("final_answer") or "").strip()
-                rationale = str(args.get("rationale") or "").strip()
-                citation_ids = [str(c).strip() for c in (args.get("citation_ids") or []) if str(c).strip()]
-                done_flag = True
-                new_tool_msgs.append(
-                    ToolMessage(
-                        tool_call_id=tc_id,
-                        name=name,
-                        content=json.dumps({"accepted": True, "final_answer": final_answer}, ensure_ascii=False),
+
+            elif name == "propose_brief_draft":
+                allowed, gate_reason = can_propose_brief_draft(sub_results)
+                if not allowed:
+                    emitter.emit(
+                        "middleware_block",
+                        parent_id=span_id,
+                        agent="lead",
+                        title="临时简报副本被门禁拦截（尚未充分尝试或无冲突）",
+                        status="warn",
+                        data={"reason": gate_reason},
                     )
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name=name,
+                            content=json.dumps({"accepted": False, "reason": gate_reason}, ensure_ascii=False),
+                        )
+                    )
+                else:
+                    draft_id = f"D{len(brief_drafts) + 1}"
+                    draft_obj = BriefDraft(
+                        draft_id=draft_id,
+                        target_assumption=str(args.get("target_assumption") or "").strip(),
+                        new_hypothesis=str(args.get("new_hypothesis") or "").strip(),
+                        reason=str(args.get("reason") or "").strip(),
+                        status="testing",
+                    )
+                    brief_drafts.append(draft_obj.model_dump())
+                    emitter.emit(
+                        "brief_draft_proposed",
+                        span_id=f"{span_id}_{draft_id}",
+                        parent_id=span_id,
+                        agent="lead",
+                        title=f"创建临时简报副本 {draft_id}: {draft_obj.new_hypothesis[:36]}",
+                        status="warn",
+                        data=draft_obj.model_dump(),
+                    )
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name=name,
+                            content=json.dumps(
+                                {
+                                    "accepted": True,
+                                    "draft_id": draft_id,
+                                    "note": f"主简报(v{brief_dict.get('version', 1)})保持未变。请调用 task(..., draft_id='{draft_id}') 实证验证后决定写回或丢弃。",
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                    )
+
+            elif name == "commit_brief_draft":
+                did = str(args.get("draft_id") or "").strip()
+                ev_cids = [str(x).strip() for x in (args.get("citation_ids") or []) if str(x).strip()]
+                res_sum = str(args.get("resolution_summary") or "").strip()
+                target = next((d for d in brief_drafts if d.get("draft_id") == did and d.get("status") == "testing"), None)
+                if target is None:
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name=name,
+                            content=json.dumps({"committed": False, "reason": f"未找到处于 testing 状态的副本 {did}"}, ensure_ascii=False),
+                        )
+                    )
+                elif not citations.has_valid_citations(ev_cids):
+                    emitter.emit(
+                        "middleware_block",
+                        parent_id=span_id,
+                        agent="lead",
+                        title=f"拒绝写回副本 {did}：缺少有效引用实证",
+                        status="warn",
+                        data={"draft_id": did, "citation_ids": ev_cids},
+                    )
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name=name,
+                            content=json.dumps(
+                                {"committed": False, "reason": "写回主简报必须附带至少 1 个已登记的有效引用 ID（[C#]）。"},
+                                ensure_ascii=False,
+                            ),
+                        )
+                    )
+                else:
+                    target["status"] = "committed"
+                    target["evidence_cids"] = ev_cids
+                    target["resolution"] = res_sum
+                    old_ver = int(brief_dict.get("version") or 1)
+                    brief_dict["version"] = old_ver + 1
+                    hist = list(brief_dict.get("revision_history") or [])
+                    hist.append(
+                        {
+                            "version": brief_dict["version"],
+                            "draft_id": did,
+                            "replaced": target.get("target_assumption"),
+                            "adopted": target.get("new_hypothesis"),
+                            "resolution": res_sum,
+                            "citation_ids": ev_cids,
+                        }
+                    )
+                    brief_dict["revision_history"] = hist
+                    steps = list(brief_dict.get("plan_steps") or [])
+                    steps.append(f"[v{brief_dict['version']} 实证修订({did})] {target.get('new_hypothesis')}")
+                    brief_dict["plan_steps"] = steps
+                    metrics["committed_revisions"] += 1
+                    emitter.emit(
+                        "brief_committed",
+                        span_id=f"{span_id}_commit_{did}",
+                        parent_id=span_id,
+                        agent="lead",
+                        title=f"临时副本 {did} 验证通过 → 写回主简报 v{brief_dict['version']}",
+                        status="ok",
+                        data={"draft": target, "brief_version": brief_dict["version"]},
+                    )
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name=name,
+                            content=json.dumps({"committed": True, "brief_version": brief_dict["version"]}, ensure_ascii=False),
+                        )
+                    )
+
+            elif name == "discard_brief_draft":
+                did = str(args.get("draft_id") or "").strip()
+                reason = str(args.get("reason") or "").strip()
+                target = next((d for d in brief_drafts if d.get("draft_id") == did and d.get("status") == "testing"), None)
+                if target is not None:
+                    target["status"] = "discarded"
+                    target["resolution"] = reason
+                    emitter.emit(
+                        "brief_discarded",
+                        span_id=f"{span_id}_discard_{did}",
+                        parent_id=span_id,
+                        agent="lead",
+                        title=f"丢弃临时副本 {did}（主简报未变）",
+                        status="muted",
+                        data={"draft_id": did, "reason": reason},
+                    )
+                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"discarded": True, "draft_id": did}, ensure_ascii=False)))
+                else:
+                    new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=json.dumps({"discarded": False, "reason": f"未找到副本 {did}"}, ensure_ascii=False)))
+
+            elif name == "submit_answer":
+                cand_answer = str(args.get("final_answer") or "").strip()
+                cand_rat = str(args.get("rationale") or "").strip()
+                cand_cids = [str(c).strip() for c in (args.get("citation_ids") or []) if str(c).strip()]
+                cand_checks = args.get("constraint_checklist") or []
+                min_c = min(len(brief_dict.get("hard_constraints") or []), 2) or 1
+                is_complete, issues, norm_checks = validate_evidence_chain(
+                    constraint_checklist=cand_checks,
+                    citation_ids=cand_cids,
+                    citations=citations,
+                    min_constraints=min_c,
                 )
+                has_budget, _ = budget.check()
+                if not is_complete and has_budget:
+                    emitter.emit(
+                        "middleware_block",
+                        span_id=f"{span_id}_gate_reject",
+                        parent_id=span_id,
+                        agent="lead",
+                        title=f"证据链门禁拦截交卷：{len(issues)} 处未闭合",
+                        status="warn",
+                        data={"candidate_answer": cand_answer, "issues": issues, "checklist": norm_checks},
+                    )
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name=name,
+                            content=json.dumps(
+                                {
+                                    "accepted": False,
+                                    "reason": "证据链尚不完整，代码门禁拒绝提前交卷！请针对下列缺口派 verifier 反向核验，或创建临时简报副本质疑上游前提。",
+                                    "issues": issues,
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                    )
+                else:
+                    final_answer = cand_answer
+                    rationale = cand_rat
+                    citation_ids = cand_cids
+                    constraint_checklist = norm_checks
+                    chain_complete = is_complete
+                    done_flag = True
+                    new_tool_msgs.append(
+                        ToolMessage(
+                            tool_call_id=tc_id,
+                            name=name,
+                            content=json.dumps(
+                                {"accepted": True, "final_answer": final_answer, "chain_complete": chain_complete},
+                                ensure_ascii=False,
+                            ),
+                        )
+                    )
             else:
                 new_tool_msgs.append(ToolMessage(tool_call_id=tc_id, name=name, content=f"未知工具: {name}"))
 
-        # 为被并发限流拦截的 task() 补清晰回执，防止悬空工具调用
         for tc in limited.dropped_task_calls:
             tc_id = str(tc.get("id") or "dropped_task")
             new_tool_msgs.append(
@@ -429,8 +742,9 @@ def build_flow_runtime(
                 )
             )
 
-        # 并发执行保留的 explorer / verifier 子代理
-        brief_obj = ResearchBrief.model_validate(state.get("brief") or {})
+        brief_obj = ResearchBrief.model_validate(brief_dict or {})
+        draft_map = {d["draft_id"]: BriefDraft.model_validate(d) for d in brief_drafts if d.get("draft_id")}
+
         if limited.kept_task_calls:
             async def _spawn(idx: int, tc: dict[str, Any]) -> tuple[str, SubagentResult]:
                 tc_id = str(tc.get("id") or f"task_{round_no}_{idx}")
@@ -441,6 +755,8 @@ def build_flow_runtime(
                 cmode = args.get("context_mode")
                 if cmode not in ("isolated", "snapshot"):
                     cmode = "isolated"
+                did = str(args.get("draft_id") or "").strip()
+                draft_obj = draft_map.get(did) if did else None
                 budget.consume_tools(1)
                 res = await run_subagent(
                     task_id=f"r{round_no}_s{idx}_{atype[:3]}",
@@ -462,6 +778,7 @@ def build_flow_runtime(
                     emitter=emitter,
                     budget=budget,
                     token_sink=_add_tokens,
+                    draft=draft_obj,
                     cancel_event=cancel_event,
                 )
                 return tc_id, res
@@ -493,6 +810,8 @@ def build_flow_runtime(
 
         messages.extend(new_tool_msgs)
         out: dict[str, Any] = {
+            "brief": brief_dict,
+            "brief_drafts": brief_drafts,
             "messages": messages,
             "known_aliases": known_aliases,
             "subagent_results": sub_results,
@@ -500,25 +819,34 @@ def build_flow_runtime(
             "final_answer": final_answer,
             "rationale": rationale,
             "citation_ids": citation_ids,
+            "constraint_checklist": constraint_checklist,
+            "chain_complete": chain_complete,
         }
-        _checkpoint(f"{round_no + 1:02d}_after_lead_r{round_no}", {**state, **out}, next_node="finalize_answer" if done_flag else "lead_agent")
+        _checkpoint(
+            f"{round_no + 1:02d}_after_lead_r{round_no}",
+            {**state, **out},
+            next_node="finalize_answer" if done_flag else "lead_agent",
+        )
         return out
 
     async def finalize_answer_node(state: FlowState) -> dict[str, Any]:
         _check_cancel()
-        if state.get("final_answer"):
+        if state.get("final_answer") and state.get("chain_complete"):
             return {
                 "final_answer": state["final_answer"],
                 "rationale": state.get("rationale", ""),
                 "citation_ids": state.get("citation_ids") or [],
+                "constraint_checklist": state.get("constraint_checklist") or [],
+                "chain_complete": True,
             }
         t0 = time.perf_counter()
-        emitter.emit("node_start", span_id="finalize", agent="lead", title="综合证据并输出最终短答案", status="running")
+        emitter.emit("node_start", span_id="finalize", agent="lead", title="证据链终审与诚实收口", status="running")
         brief_obj = ResearchBrief.model_validate(state.get("brief") or {})
         sub_digest = [
             {
                 "task_id": r.get("task_id"),
                 "agent_type": r.get("agent_type"),
+                "draft_id": r.get("draft_id"),
                 "status": r.get("status"),
                 "verdict": r.get("verdict"),
                 "candidates": r.get("candidates"),
@@ -534,6 +862,7 @@ def build_flow_runtime(
         prompt = FINALIZE_PROMPT.format(
             question=state["question"],
             answer_format=brief_obj.answer_format,
+            constraints_json=json.dumps(brief_obj.hard_constraints, ensure_ascii=False),
             summary_text=state.get("summary_text") or "（无）",
             subagent_summary=json.dumps(sub_digest, ensure_ascii=False, indent=2),
             citations_text=cit_text,
@@ -544,16 +873,37 @@ def build_flow_runtime(
         ans = str(obj.get("final_answer") or "").strip()
         rat = str(obj.get("rationale") or "").strip()
         cids = [str(c).strip() for c in (obj.get("citation_ids") or []) if str(c).strip()]
+        checks_raw = obj.get("constraint_checklist") or []
+        min_c = min(len(brief_obj.hard_constraints), 2) or 1
+        is_complete, issues, norm_checks = validate_evidence_chain(
+            constraint_checklist=checks_raw,
+            citation_ids=cids,
+            citations=citations,
+            min_constraints=min_c,
+        )
         emitter.emit(
             "node_end",
             span_id="finalize",
             agent="lead",
-            title=f"最终结论: {ans[:40] or '（空）'}",
-            status="ok" if ans else "warn",
+            title=f"最终结论: {ans[:32] or '（空）'} · {'证据链完整 ✓' if is_complete else '存在断链 ⚠'}",
+            status="ok" if is_complete else "warn",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
-            data={"final_answer": ans, "rationale": rat, "citation_ids": cids},
+            data={
+                "final_answer": ans,
+                "rationale": rat,
+                "citation_ids": cids,
+                "chain_complete": is_complete,
+                "gate_issues": issues,
+                "constraint_checklist": norm_checks,
+            },
         )
-        return {"final_answer": ans, "rationale": rat, "citation_ids": cids}
+        return {
+            "final_answer": ans,
+            "rationale": rat,
+            "citation_ids": cids,
+            "constraint_checklist": norm_checks,
+            "chain_complete": is_complete,
+        }
 
     def _route_after_lead(state: FlowState) -> str:
         if state.get("done"):
@@ -585,6 +935,7 @@ def restore_state_from_checkpoint(cp: dict[str, Any]) -> FlowState:
     return FlowState(
         question=cp.get("question", ""),
         brief=cp.get("brief") or {},
+        brief_drafts=cp.get("brief_drafts") or [],
         messages=messages_from_dict(cp.get("messages") or []),
         summary_text=cp.get("summary_text", ""),
         known_aliases=cp.get("known_aliases") or {},
@@ -592,6 +943,8 @@ def restore_state_from_checkpoint(cp: dict[str, Any]) -> FlowState:
         final_answer=cp.get("final_answer", ""),
         rationale=cp.get("rationale", ""),
         citation_ids=cp.get("citation_ids") or [],
+        constraint_checklist=cp.get("constraint_checklist") or [],
+        chain_complete=bool(cp.get("chain_complete", False)),
         done=bool(cp.get("done", False)),
         budget_reason=cp.get("budget_reason", ""),
         lead_round=int(cp.get("lead_round", 0)),

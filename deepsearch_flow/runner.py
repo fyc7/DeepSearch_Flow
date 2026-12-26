@@ -138,6 +138,10 @@ async def execute_run(
         summary.final_answer = str(final_state.get("final_answer") or "").strip()
         summary.rationale = str(final_state.get("rationale") or "").strip()
         summary.citation_ids = list(final_state.get("citation_ids") or [])
+        summary.constraint_checklist = list(final_state.get("constraint_checklist") or [])
+        summary.chain_complete = bool(final_state.get("chain_complete", False))
+        summary.brief_version = int((final_state.get("brief") or {}).get("version") or 1)
+        summary.committed_revisions = int(metrics.get("committed_revisions") or 0)
         summary.status = "budget_exhausted" if final_state.get("budget_reason") else "completed"
         summary.lead_steps = budget.lead_steps
         summary.total_tool_calls = budget.tool_calls

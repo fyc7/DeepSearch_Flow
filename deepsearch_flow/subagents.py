@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""专职子代理执行器（explorer / verifier）：
-- 物理移除 task() 工具（strip_task_tool），绝不可能套娃裂变
-- 支持 isolated（默认白纸）与 snapshot（带精简 summary_text 与已实证事实/别名）
-- 每个子代理独立 timeout_s 隔离，超时仅标记 TIMED_OUT，不拖累同批兄弟子代理
-- 内置 web_search（多源报错透传 + 快模型重排 + 抓取 + 结构化压缩 + 引用登记）与 load_skill
+"""专职子代理执行器（explorer / verifier · v0.2.0）：
+- 修复末轮空总结 Bug：若达到 max_turns 仍停在工具调用，追加一次无工具强制总结回合，绝不丢弃已抓证据
+- verifier 支持 4 态裁决：supported / rejected / insufficient / premise_conflict（质疑上游前提）
+- 支持携带临时简报副本（draft_id + draft_context）定向验证替代假设
+- 物理移除 task() 工具（strip_task_tool）+ 单子代理独立 timeout_s 隔离
 """
 from __future__ import annotations
 
@@ -13,13 +13,13 @@ import re
 import time
 from typing import Any, Callable, Literal, Optional
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 
 from .config import FlowConfig, extract_token_usage
 from .events import TraceEmitter
 from .middlewares import BudgetGuard, repair_dangling_tool_calls, strip_task_tool
-from .schemas import CitationRecord, ResearchBrief, SearchBatch, SubagentResult
+from .schemas import BriefDraft, CitationRecord, ResearchBrief, SearchBatch, SubagentResult
 from .skills import SkillRegistry
 from .tools.citations import CitationRegistry
 from .tools.compress import compress_document
@@ -32,26 +32,29 @@ EXPLORER_SYSTEM = """你是 DeepSearch_Flow 的 **explorer（宽搜与线索挖�
 你运行在隔离隔间中，只能使用提供的搜索与技能工具（不能再派生子代理）。
 
 职责：
-1. 围绕给定任务构造精准、多样化的查询（必要时并行使用中文名、英文原名、港台/早期译名）。
-2. 认真检查搜索回执里的 `source_errors` 和 `empty_reason`：若是源报错，换词重试，绝不能误判成“不存在”。
+1. 围绕给定任务构造精准、多样化的查询（必要时并用中英文、官方名、港台/早期译名）。
+2. 检查搜索回执里的 `source_errors` 和 `empty_reason`：若是源报错，换词重试，绝不误判为“不存在”。
 3. 若网页实证了某实体的其他正式名/别名，必须完整记入最终 JSON 的 `aliases` 中。
-4. 发现多个合理候选时全部列出，交给下游 `verifier` 核验。
-5. 建议在首轮或遇阻时调用 `load_skill("deep_search")` 展开完整策略。
+4. 发现多个合理候选时全部列出，交给下游 `verifier` 独立反向核验。
+5. 遇阻时可调用 `load_skill("deep_search")` 展开完整策略。
 
 完成搜查后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
-{{"summary": "简洁实证结论", "candidates": ["候选1", "候选2"], "aliases": {{"候选1": ["别名A", "英文名"]}}, "citation_ids": ["C1", "C2"]}}"""
+{{"summary": "简洁实证结论（附 [C#] 引用）", "candidates": ["候选1", "候选2"], "aliases": {{"候选1": ["别名A", "英文名"]}}, "citation_ids": ["C1", "C2"]}}"""
 
-VERIFIER_SYSTEM = """你是 DeepSearch_Flow 的 **verifier（独立核验子代理）**。
-你运行在隔离隔间中，一次只核验一个候选实体或一条交叉关系，只能使用提供的搜索与技能工具（不能再派生子代理）。
+VERIFIER_SYSTEM = """你是 DeepSearch_Flow 的 **verifier（独立反向核验与前提质疑子代理）**。
+你运行在隔离隔间中，一次只核验一个候选实体或一条替代假设，只能使用提供的搜索与技能工具（不能再派生子代理）。
 
-职责：
-1. 逐条核对硬约束：必须拿到直接原文证据，缺少证据只能判 `insufficient`，不得因为“没看到反证”判 `supported`。
-2. 严防同名不同义污染（核对领域、厂商、年代是否与题意相符）。
-3. 若属性几乎全吻合但字面名称与上游对不上，必须做一次**反向别名验证查询**。
-4. 建议调用 `load_skill("verify_entity")` 展开完整核验守则。
+核心原则（反推核验 + 可质疑上游一切结论）：
+1. **假设候选就是答案，反向逐条核对原题硬约束**：缺直接证据只能判 `insufficient`，不得因“未见反证”判 `supported`。
+2. **区分“候选错了”还是“上游简报/前提理解偏了”**：
+   - 若某候选已吻合多项强约束，唯独与上游某条假设/分类/译名矛盾，先用该候选的真实实体反向检索验证冲突点；
+   - 若反向检索表明**上游前提可能窄化或有误**，且当前尚未全链闭合，裁决为 **`premise_conflict`**，并在 `summary` 中清晰写明“冲突的旧假设 + 建议的替代方向 + 实证引用 [C#]”；
+   - 若反向核验已拿到完整实证把断链彻底接通，直接裁决为 `supported` 并给出全部关键 `[C#]`。
+3. 严防同名不同义污染（核对领域、主体、年代是否一致）。
+4. 必要时调用 `load_skill("verify_entity")` 展开完整核验守则。
 
 完成核验后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
-{{"verdict": "supported|rejected|insufficient", "summary": "逐条硬约束核验依据（注明引用 [C#]）", "candidates": ["通过则填候选名，否则空数组"], "aliases": {{"候选名": ["实证别名"]}}, "citation_ids": ["C1"]}}"""
+{{"verdict": "supported|rejected|insufficient|premise_conflict", "summary": "逐条硬约束核验依据与冲突分析（注明 [C#]）", "candidates": ["通过或强候选名"], "aliases": {{"实体": ["实证别名"]}}, "citation_ids": ["C1"]}}"""
 
 
 def _parse_json_dict(text: str) -> Optional[dict]:
@@ -127,7 +130,6 @@ async def execute_search_pipeline(
         }
         return json.dumps(payload, ensure_ascii=False), [], {}
 
-    # 抓取前轻量重排漏斗
     t_rr = time.perf_counter()
     ranked = await rerank_search_results(
         flash_llm,
@@ -290,23 +292,26 @@ async def run_subagent(
     emitter: TraceEmitter,
     budget: BudgetGuard,
     token_sink: Callable[[dict[str, int]], None],
+    draft: Optional[BriefDraft] = None,
     cancel_event: Optional[asyncio.Event] = None,
 ) -> SubagentResult:
     """在独立隔间运行一次 explorer 或 verifier 子代理，强制超时隔离并禁止递归派生。"""
     t0 = time.perf_counter()
     agent_label = f"{agent_type}:{task_id}"
     span_id = f"sub_{task_id}"
+    draft_id = draft.draft_id if draft is not None else ""
     emitter.emit(
         "subagent_start",
         span_id=span_id,
         parent_id="lead",
         agent=agent_label,
-        title=f"启动 {agent_type} ({context_mode}): {instruction[:48]}",
+        title=f"启动 {agent_type} ({context_mode}" + (f" · 副本 {draft_id}" if draft_id else "") + f"): {instruction[:48]}",
         status="running",
         data={
             "task_id": task_id,
             "agent_type": agent_type,
             "context_mode": context_mode,
+            "draft_id": draft_id,
             "focus_entity": focus_entity,
             "instruction": instruction,
         },
@@ -377,7 +382,6 @@ async def run_subagent(
         )
         return content or f"未找到技能：{name}"
 
-    # 物理移除任何 task() 工具，从根源消灭子代理套娃
     worker_tools = strip_task_tool([web_search_tool, load_skill_tool])
     llm_with_tools = flash_llm.bind_tools(worker_tools)
     tool_map = {t.name: t for t in worker_tools}
@@ -388,10 +392,19 @@ async def run_subagent(
     context_lines = [
         f"原始问题：{question}",
         f"硬约束：{'；'.join(brief.hard_constraints) or '详见原题'}",
+        f"当前主简报版本：v{brief.version}",
         f"当前子任务：{instruction}",
     ]
     if focus_entity:
         context_lines.append(f"重点核验对象：{focus_entity}")
+    if draft is not None:
+        context_lines.append(
+            f"【临时简报副本 {draft.draft_id}（待验证，尚未写回主简报）】\n"
+            f"- 质疑的旧假设：{draft.target_assumption}\n"
+            f"- 替代新假设：{draft.new_hypothesis}\n"
+            f"- 质疑理由：{draft.reason}\n"
+            "请围绕该临时副本的替代新假设重点查证，给出明确实证与引用 ID。"
+        )
     if context_mode == "snapshot":
         if snapshot_summary.strip():
             context_lines.append(f"阶段精简快照（snapshot）：\n{snapshot_summary.strip()}")
@@ -405,6 +418,7 @@ async def run_subagent(
     async def _loop() -> SubagentResult:
         nonlocal messages
         final_text = ""
+        ended_with_tools = False
         for turn in range(1, max_turns + 1):
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("user_stopped")
@@ -415,6 +429,7 @@ async def run_subagent(
                     agent_type=agent_type,
                     instruction=instruction,
                     context_mode=context_mode,
+                    draft_id=draft_id,
                     status="budget_blocked",
                     summary=f"总预算触发熔断：{reason}",
                     citation_ids=cids_seen,
@@ -431,20 +446,19 @@ async def run_subagent(
             _local_sink(extract_token_usage(resp))
             messages.append(resp)
             final_text = str(getattr(resp, "content", "") or "").strip()
+            tcs = getattr(resp, "tool_calls", None) or []
             transcript_log.append(
                 {
                     "turn": turn,
                     "content": final_text[:1200],
-                    "tool_calls": [
-                        {"name": tc.get("name"), "args": tc.get("args")}
-                        for tc in (getattr(resp, "tool_calls", None) or [])
-                    ],
+                    "tool_calls": [{"name": tc.get("name"), "args": tc.get("args")} for tc in tcs],
                 }
             )
-            tcs = getattr(resp, "tool_calls", None) or []
             if not tcs:
+                ended_with_tools = False
                 break
 
+            ended_with_tools = True
             for tc in tcs:
                 name = str(tc.get("name") or "")
                 tc_id = str(tc.get("id") or f"{task_id}_{turn}_{name}")
@@ -464,6 +478,28 @@ async def run_subagent(
                     out = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
                 messages.append(ToolMessage(tool_call_id=tc_id, name=name, content=str(out)))
 
+        # 修复空总结 Bug：若耗尽 max_turns 仍停在工具调用，或未产生有效正文，追加一次无工具强制总结回合
+        if ended_with_tools or not final_text:
+            messages, _ = repair_dangling_tool_calls(
+                messages, emitter=emitter, agent=agent_label, parent_id=span_id
+            )
+            messages.append(
+                HumanMessage(
+                    content=(
+                        "已达到本隔间检索上限。请立即停止调用任何工具，仅基于上面已拿到的真实证据与引用 ID，"
+                        "严格输出最终 JSON 对象（不要 markdown 代码块）。"
+                    )
+                )
+            )
+            try:
+                final_resp = await flash_llm.ainvoke(messages)
+                _local_sink(extract_token_usage(final_resp))
+                final_text = str(getattr(final_resp, "content", "") or "").strip()
+                transcript_log.append({"turn": max_turns + 1, "forced_summary": True, "content": final_text[:1200]})
+            except Exception as exc:
+                final_text = ""
+                transcript_log.append({"turn": max_turns + 1, "forced_summary_error": str(exc)[:160]})
+
         obj = _parse_json_dict(final_text) or {}
         candidates = [str(c).strip() for c in (obj.get("candidates") or []) if str(c).strip()]
         raw_aliases = obj.get("aliases") or {}
@@ -478,7 +514,7 @@ async def run_subagent(
 
         verdict = obj.get("verdict")
         if agent_type == "verifier":
-            if verdict not in ("supported", "rejected", "insufficient"):
+            if verdict not in ("supported", "rejected", "insufficient", "premise_conflict"):
                 verdict = "insufficient"
             if verdict == "supported":
                 citations.mark_verified([str(x) for x in (obj.get("citation_ids") or cids_seen)])
@@ -488,12 +524,15 @@ async def run_subagent(
         raw_cids = [str(x).strip() for x in (obj.get("citation_ids") or []) if str(x).strip()]
         merged_cids = list(dict.fromkeys(raw_cids + cids_seen))
         summary = str(obj.get("summary") or final_text[:600]).strip()
-        status = "ok" if (summary or candidates) else "no_evidence"
+        if not summary and merged_cids:
+            summary = f"已收集 {len(merged_cids)} 条相关引用（{', '.join(merged_cids[:6])}），待汇总核验。"
+        status = "ok" if (summary or candidates or merged_cids) else "no_evidence"
         return SubagentResult(
             task_id=task_id,
             agent_type=agent_type,
             instruction=instruction,
             context_mode=context_mode,
+            draft_id=draft_id,
             status=status,
             summary=summary,
             candidates=candidates,
@@ -514,6 +553,7 @@ async def run_subagent(
             agent_type=agent_type,
             instruction=instruction,
             context_mode=context_mode,
+            draft_id=draft_id,
             status="timed_out",
             summary=f"子代理超时（>{timeout_s:.0f}s），已安全隔离并保留同批其他成果。",
             citation_ids=cids_seen,
@@ -529,6 +569,7 @@ async def run_subagent(
             agent_type=agent_type,
             instruction=instruction,
             context_mode=context_mode,
+            draft_id=draft_id,
             status="error",
             summary="用户已停止任务。",
             citation_ids=cids_seen,
@@ -544,6 +585,7 @@ async def run_subagent(
             agent_type=agent_type,
             instruction=instruction,
             context_mode=context_mode,
+            draft_id=draft_id,
             status="error",
             summary=f"子代理异常：{type(exc).__name__}: {str(exc)[:200]}",
             citation_ids=cids_seen,
@@ -566,7 +608,7 @@ async def run_subagent(
         span_id=span_id,
         parent_id="lead",
         agent=agent_label,
-        title=f"完成 {agent_type} [{result.status}]" + (f" · {result.verdict}" if result.verdict else ""),
+        title=f"完成 {agent_type} [{result.status}]" + (f" · {result.verdict}" if result.verdict else "") + (f" · 副本 {draft_id}" if draft_id else ""),
         status="ok" if result.status == "ok" else ("warn" if result.status in ("timed_out", "no_evidence", "budget_blocked") else "error"),
         elapsed_ms=result.elapsed_ms,
         data=result.model_dump(),

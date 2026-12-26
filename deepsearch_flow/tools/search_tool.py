@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""升级版多源搜索工具：
-- 迁移自 DeepSearch_Agent，支持 Serper / 阿里云 IQS / DuckDuckGo / Wikipedia / Bocha / SerpApi
-- 关键升级：返回完整 SearchBatch（明确透传 source_counts / source_errors / empty_reason）
-- 支持按 run 工作区读写搜索快照（保障可复现与断点续跑）
+"""升级版多源搜索工具（v0.2.0）：
+- 修复并发查询共享 self.last_error 导致报错串味的竞态 Bug：每次调用独立返回 (results, error)
+- 默认移除全程 403 的 wikipedia（仍可手动在 SEARCH_SOURCES 中显式启用）
+- 返回完整 SearchBatch（source_counts / source_errors / empty_reason）并支持工作区快照缓存
 """
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from ..workspace import RunWorkspace
 
 class AsyncSearcher(Protocol):
     name: str
-    last_error: Optional[str]
 
     async def search(self, query: str) -> List[SearchResult]:
         ...
@@ -34,10 +33,8 @@ class SerperSearcher:
         self.max_results = max_results
         self.timeout_s = timeout_s
         self.safe = (safe or "active").strip().lower()
-        self.last_error: Optional[str] = None
 
-    async def search(self, query: str) -> List[SearchResult]:
-        self.last_error = None
+    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
             async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
                 resp = await client.post(
@@ -48,15 +45,18 @@ class SerperSearcher:
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            return []
+            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
         out: list[SearchResult] = []
         for item in data.get("organic") or []:
             title = (item.get("title") or "").strip()
             link = (item.get("link") or "").strip()
             if title and link:
                 out.append(SearchResult(title=title, url=link, snippet=item.get("snippet"), source=self.name))
-        return out[: self.max_results]
+        return out[: self.max_results], None
+
+    async def search(self, query: str) -> List[SearchResult]:
+        rows, _ = await self.search_with_error(query)
+        return rows
 
 
 class AliyunIQSSearcher:
@@ -76,10 +76,8 @@ class AliyunIQSSearcher:
         self.auth_mode = auth_mode.lower().strip() or "bearer"
         self.max_results = max_results
         self.timeout_s = timeout_s
-        self.last_error: Optional[str] = None
 
-    async def search(self, query: str) -> List[SearchResult]:
-        self.last_error = None
+    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         headers = {"Content-Type": "application/json"}
         if self.auth_mode in ("x-api-key", "x_api_key", "xapikey"):
             headers["X-API-Key"] = self.api_key
@@ -96,8 +94,7 @@ class AliyunIQSSearcher:
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            return []
+            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
         items = data.get("pageItems") or (data.get("result") or {}).get("pageItems") or []
         out: list[SearchResult] = []
         for item in items:
@@ -106,7 +103,11 @@ class AliyunIQSSearcher:
             snippet = item.get("snippet") or item.get("summary") or item.get("mainText")
             if title and link:
                 out.append(SearchResult(title=title, url=link, snippet=snippet, source=self.name))
-        return out[: self.max_results]
+        return out[: self.max_results], None
+
+    async def search(self, query: str) -> List[SearchResult]:
+        rows, _ = await self.search_with_error(query)
+        return rows
 
 
 class BochaSearcher:
@@ -115,10 +116,8 @@ class BochaSearcher:
         self.api_key = api_key
         self.max_results = max_results
         self.timeout_s = timeout_s
-        self.last_error: Optional[str] = None
 
-    async def search(self, query: str) -> List[SearchResult]:
-        self.last_error = None
+    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
             async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
                 resp = await client.post(
@@ -129,11 +128,9 @@ class BochaSearcher:
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            return []
+            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
         if data.get("code") != 200:
-            self.last_error = f"bocha_code={data.get('code')}: {data.get('msg', '')}"
-            return []
+            return [], f"bocha_code={data.get('code')}: {data.get('msg', '')}"
         items = ((data.get("data") or {}).get("webPages") or {}).get("value") or []
         out: list[SearchResult] = []
         for item in items:
@@ -141,22 +138,23 @@ class BochaSearcher:
             link = (item.get("url") or "").strip()
             if title and link:
                 out.append(SearchResult(title=title, url=link, snippet=item.get("snippet"), source=self.name))
-        return out[: self.max_results]
+        return out[: self.max_results], None
+
+    async def search(self, query: str) -> List[SearchResult]:
+        rows, _ = await self.search_with_error(query)
+        return rows
 
 
 class DuckDuckGoSearcher:
     def __init__(self, max_results: int = 5):
         self.name = "duckduckgo"
         self.max_results = max_results
-        self.last_error: Optional[str] = None
 
-    def _search_sync(self, query: str) -> List[SearchResult]:
-        self.last_error = None
+    def _search_sync(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
             from ddgs import DDGS
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            return []
+            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
         out: list[SearchResult] = []
         try:
             with DDGS() as ddgs:
@@ -166,12 +164,15 @@ class DuckDuckGoSearcher:
                     if url and title:
                         out.append(SearchResult(title=title, url=url, snippet=r.get("body"), source=self.name))
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            return []
-        return out
+            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        return out, None
+
+    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        return await asyncio.to_thread(self._search_sync, query)
 
     async def search(self, query: str) -> List[SearchResult]:
-        return await asyncio.to_thread(self._search_sync, query)
+        rows, _ = await self.search_with_error(query)
+        return rows
 
 
 class WikipediaSearcher:
@@ -179,15 +180,13 @@ class WikipediaSearcher:
         self.name = "wikipedia"
         self.max_results = max_results
         self.timeout_s = timeout_s
-        self.last_error: Optional[str] = None
 
-    async def search(self, query: str) -> List[SearchResult]:
-        self.last_error = None
+    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
             async with httpx.AsyncClient(
                 timeout=self.timeout_s,
                 follow_redirects=True,
-                headers={"User-Agent": "DeepSearchFlow/0.1 (research-eval)"},
+                headers={"User-Agent": "DeepSearchFlow/0.2 (https://localhost; research-eval)"},
             ) as client:
                 resp = await client.get(
                     "https://en.wikipedia.org/w/api.php",
@@ -203,8 +202,7 @@ class WikipediaSearcher:
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as e:
-            self.last_error = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-            return []
+            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
         items = (data.get("query") or {}).get("search") or []
         out: list[SearchResult] = []
         for item in items:
@@ -220,11 +218,15 @@ class WikipediaSearcher:
                     source=self.name,
                 )
             )
-        return out
+        return out, None
+
+    async def search(self, query: str) -> List[SearchResult]:
+        rows, _ = await self.search_with_error(query)
+        return rows
 
 
 class MultiSourceSearcher:
-    """并发多源搜索 + URL 归一化去重 + 轮询交错合并 + 显式报错分类回执。"""
+    """并发多源搜索 + URL 归一化去重 + 轮询交错合并 + 线程/协程隔离的报错分类回执。"""
 
     def __init__(self, searchers: list[AsyncSearcher], max_results: int = 10):
         self.name = "multi_source"
@@ -243,6 +245,13 @@ class MultiSourceSearcher:
         if netloc.startswith("www."):
             netloc = netloc[4:]
         return f"{parsed.scheme.lower()}://{netloc}{parsed.path}".rstrip("/")
+
+    async def _call_one(self, searcher: Any, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        if hasattr(searcher, "search_with_error"):
+            return await searcher.search_with_error(query)
+        rows = await searcher.search(query)
+        err = getattr(searcher, "last_error", None)
+        return rows if isinstance(rows, list) else [], str(err) if err else None
 
     async def search_batch(
         self,
@@ -264,7 +273,7 @@ class MultiSourceSearcher:
                 source_errors={"config": "no_search_sources_configured"},
             )
 
-        raw = await asyncio.gather(*(s.search(query) for s in self.searchers), return_exceptions=True)
+        raw = await asyncio.gather(*(self._call_one(s, query) for s in self.searchers), return_exceptions=True)
         source_counts: dict[str, int] = {}
         source_errors: dict[str, str] = {}
         buckets: list[list[SearchResult]] = []
@@ -276,11 +285,10 @@ class MultiSourceSearcher:
                 source_errors[src_name] = f"{type(item).__name__}: {item}"
                 buckets.append([])
                 continue
-            rows = item if isinstance(item, list) else []
+            rows, err = item
             source_counts[src_name] = len(rows)
-            err = getattr(self.searchers[i], "last_error", None)
             if err:
-                source_errors[src_name] = str(err)
+                source_errors[src_name] = err
             tagged = [
                 SearchResult(
                     title=r.title,

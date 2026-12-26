@@ -146,6 +146,10 @@ class RunWorkspace:
                     "final_answer": summary.final_answer,
                     "rationale": summary.rationale,
                     "citation_ids": summary.citation_ids,
+                    "chain_complete": summary.chain_complete,
+                    "constraint_checklist": summary.constraint_checklist,
+                    "brief_version": summary.brief_version,
+                    "committed_revisions": summary.committed_revisions,
                     "exact_match": summary.exact_match,
                     "citation_ok": summary.citation_ok,
                     "failure_category": summary.failure_category,
@@ -155,18 +159,27 @@ class RunWorkspace:
             ),
             encoding="utf-8",
         )
+        chain_label = "完整闭环 ✓" if summary.chain_complete else ("存在断链 ⚠" if summary.chain_complete is False else "—")
         lines = [
             f"# {summary.question_id or summary.run_id}",
             "",
             f"**问题**：{summary.question}",
             "",
-            f"**最终答案**：{summary.final_answer or '（空）'}",
+            f"**最终答案**：{summary.final_answer or '（空）'}（证据链：{chain_label}｜简报版本：v{summary.brief_version}）",
             "",
             f"**推理与核验依据**：{summary.rationale or '—'}",
             "",
-            "## 可核验引用",
+            "## 硬约束核对表",
             "",
         ]
+        if summary.constraint_checklist:
+            for item in summary.constraint_checklist:
+                st = "✓" if item.get("status") == "verified" else "✗"
+                cid = f" [{item.get('citation_id')}]" if item.get("citation_id") else ""
+                lines.append(f"- {st} **{item.get('constraint', '')}**{cid}：{item.get('evidence', '')}")
+        else:
+            lines.append("- （无核对表）")
+        lines.extend(["", "## 可核验引用", ""])
         if citations:
             for c in citations:
                 flag = "✓" if c.verified else "·"

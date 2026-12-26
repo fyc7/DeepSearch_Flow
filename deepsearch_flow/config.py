@@ -64,7 +64,7 @@ class GuardrailConfig:
 
 @dataclass(frozen=True)
 class RetrievalConfig:
-    search_sources: str = "serper,iqs,duckduckgo,wikipedia"
+    search_sources: str = "serper,iqs,duckduckgo"
     per_source_results: int = 5
     max_results: int = 10
     search_timeout_s: float = 20.0
@@ -133,7 +133,7 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
         summarize_char_budget=max(2000, _env_int("SUMMARIZE_CHAR_BUDGET", 12000)),
     )
     retrieval = RetrievalConfig(
-        search_sources=_env("SEARCH_SOURCES", "serper,iqs,duckduckgo,wikipedia"),
+        search_sources=_env("SEARCH_SOURCES", "serper,iqs,duckduckgo"),
         per_source_results=max(1, _env_int("SEARCH_PER_SOURCE_RESULTS", 5)),
         max_results=max(3, _env_int("SEARCH_MAX_RESULTS", 10)),
         search_timeout_s=max(5.0, _env_float("SEARCH_TIMEOUT_S", 20.0)),
