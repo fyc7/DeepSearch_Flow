@@ -150,6 +150,8 @@ class RunSummary(BaseModel):
     constraint_checklist: list[dict[str, Any]] = Field(default_factory=list)
     hypotheses: list[dict[str, Any]] = Field(default_factory=list)
     rejected_clues: list[dict[str, Any]] = Field(default_factory=list)
+    revision_log: list[dict[str, Any]] = Field(default_factory=list)
+    mentor_reviews: list[dict[str, Any]] = Field(default_factory=list)
     hypothesis_checks: int = 0
     exact_match: Optional[bool] = None
     normalized_match: Optional[bool] = None

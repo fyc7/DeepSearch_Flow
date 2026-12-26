@@ -43,6 +43,7 @@ async def execute_run(
     max_total_tool_calls: Optional[int] = None,
     lead_llm: Optional[Any] = None,
     flash_llm: Optional[Any] = None,
+    mentor_llm: Optional[Any] = None,
     searcher: Optional[Any] = None,
     fetcher: Optional[Any] = None,
     cancel_event: Optional[asyncio.Event] = None,
@@ -128,6 +129,11 @@ async def execute_run(
     try:
         lead_model = lead_llm or build_chat_llm(cfg.lead_model)
         flash_model = flash_llm or build_chat_llm(cfg.flash_model)
+        mentor_model = mentor_llm or (
+            lead_model
+            if (cfg.mentor_model is None or cfg.mentor_model == cfg.lead_model)
+            else build_chat_llm(cfg.mentor_model)
+        )
         multi_searcher = searcher or build_multi_searcher(cfg.retrieval)
         doc_fetcher = fetcher or build_fetcher(cfg.retrieval)
         skills = SkillRegistry(cfg.skills_dir)
@@ -136,6 +142,7 @@ async def execute_run(
             cfg=run_cfg,
             lead_llm=lead_model,
             flash_llm=flash_model,
+            mentor_llm=mentor_model,
             searcher=multi_searcher,
             fetcher=doc_fetcher,
             skills=skills,
@@ -156,6 +163,8 @@ async def execute_run(
         summary.constraint_checklist = list(final_state.get("constraint_checklist") or [])
         summary.hypotheses = list(final_state.get("hypotheses") or [])
         summary.rejected_clues = list(final_state.get("rejected_clues") or [])
+        summary.revision_log = list(final_state.get("revision_log") or [])
+        summary.mentor_reviews = list(final_state.get("mentor_reviews") or [])
         summary.hypothesis_checks = int(metrics.get("hypothesis_checks") or 0)
         summary.chain_complete = bool(final_state.get("chain_complete", False))
         summary.status = "budget_exhausted" if final_state.get("budget_reason") else "completed"

@@ -14,6 +14,17 @@ git revert <commit_sha>
 
 ---
 
+## v0.7.0 (2026-12-26) — 外侧独立旁观老师（Mentor）+ 可修订动态证据账本 + 终审答问对齐门禁
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **外侧独立旁观老师**（`deepsearch_flow/graph.py`、`config.py`、`runner.py`）：默认与 `Lead` 使用同一模型权重（支持 `MENTOR_MODEL` / `MENTOR_ENABLE_THINKING` 按需覆盖），**上下文彻底隔离**（仅读取原题、硬约束、动态账本、摘要与近期引用，不碰 `Lead` 试错历史）。
+  - 每轮 `Lead` 结束后安静旁观 1 眼；**留有探索空间**：仅在**连续 2 轮**判为 `drifting/stalled` 时才把方向建议注入 `Lead`（第 1 轮仅观察记录、不打断）；
+  - 交卷前（`submit_answer` / `finalize`）**100% 必做答问对齐终审**（查实体/类型/格式对应、伪确认、否定约束遗漏、推理跳步），有预算时硬否决退回。
+- **可修订动态证据账本**（`graph.py`、`schemas.py`）：新增 `apply_ledger_ops` 受控支持 4 种修订——`merge`（合并保留全 `[C#]`）、`demote`（标疑退回 `pending` 优先重验）、`replace`（凭新 `[C#]` 替换旧结论）、`rehabilitate`（凭新 `[C#]` 从黑名单平反解封），全量记入 `revision_log`。
+- **UI 可视化**（`web/static/app.js`、`web/static/styles.css`）：新增青色 **`MEN`** 旁观老师卡片（`在轨 ✓` / `观察 1/2 · 暂不干预` / `介入纠偏 ⚠` / `终审通过/驳回`）与账本修订日志条。
+
+---
+
 ## v0.6.9 (2026-12-26) — P0 硬约束 1:1 门禁 + P1 免费源按需兜底 + P2 归一化/语义判分
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。

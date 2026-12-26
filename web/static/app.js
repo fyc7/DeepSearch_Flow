@@ -78,6 +78,7 @@ function agentBadge(agent) {
   if (agent.startsWith("explorer")) return `<span class="badge b-exp">EXP</span>`;
   if (agent.startsWith("verifier")) return `<span class="badge b-ver">VER</span>`;
   if (agent.startsWith("hyp:")) return `<span class="badge b-ok">HYP</span>`;
+  if (agent === "mentor") return `<span class="badge b-men">MEN</span>`;
   if (agent === "system") return `<span class="badge b-muted">SYS</span>`;
   return `<span class="badge b-muted">LEAD</span>`;
 }
@@ -272,6 +273,9 @@ function renderRunHeader() {
   const activeRejected = (m.rejected_clues || []).length
     ? m.rejected_clues
     : (liveSnap?.rejected_clues || []);
+  const activeRevisions = (m.revision_log || []).length
+    ? m.revision_log
+    : (liveSnap?.revision_log || []);
   const liveTokens = m.tokens?.total_tokens || liveSnap?.tokens?.total_tokens || 0;
   const liveLeadSteps = m.lead_steps || liveSnap?.lead_steps || 0;
   const liveSubRuns = m.subagent_runs || liveSnap?.subagent_runs || 0;
@@ -380,6 +384,17 @@ function renderRunHeader() {
   if (prevOk) state.reviewScrollOk = prevOk.scrollTop;
   if (prevNo) state.reviewScrollNo = prevNo.scrollTop;
 
+  const revHtml = activeRevisions.length
+    ? `<div class="rev-strip" title="外侧老师对动态证据账本的修订审计记录">
+        <strong>动态账本修订（${activeRevisions.length}）</strong>：${activeRevisions.slice(-4).map((r) => {
+          const mapOp = { merge: "合并", demote: "降级待复核", replace: "替换修正", rehabilitate: "平反解封" };
+          const opName = mapOp[r.op] || r.op;
+          const target = r.target_id || (r.target_ids || []).join("+") || r.pattern || "";
+          return `[${esc(opName)} ${esc(target)}${(r.citation_ids || []).length ? ` (${esc(r.citation_ids.join(","))})` : ""}]`;
+        }).join(" · ")}
+      </div>`
+    : "";
+
   hdr.innerHTML = `
     <div class="rh-top">
       <p class="rh-q"><strong>${esc(m.question_id || "custom")}</strong> · ${esc(m.question)}</p>
@@ -392,6 +407,7 @@ function renderRunHeader() {
     ${checklistHtml}
     ${hypHtml}
     ${reviewHtml}
+    ${revHtml}
     <div class="rh-stats">
       <span>耗时 ${fmtMs(liveElapsed)}</span>
       <span>Tokens ${fmtTok(liveTokens)}</span>
@@ -567,6 +583,8 @@ function buildTimelineNodes(events) {
       "hypothesis_split",
       "hypothesis_awoken",
       "rejected_clue_added",
+      "mentor_review",
+      "ledger_revised",
       "middleware_block",
       "middleware_summarize",
       "middleware_repair",
@@ -615,6 +633,14 @@ function buildTimelineNodes(events) {
       } else if (t === "rejected_clue_added") {
         fullSubline = `确凿反证 ${(d.citation_ids || []).join(",")}：${d.reason || ""}`;
         subline = `确凿反证 ${(d.citation_ids || []).join(",")}：${clip(d.reason || "", 90)}`;
+      } else if (t === "mentor_review") {
+        const gTxt = d.guidance ? `引导：${d.guidance}` : (d.reason || "当前处于正常探索/观察区间");
+        const opsTxt = (d.applied_ops || []).length ? ` ｜ 账本修订 ${d.applied_ops.length} 笔` : "";
+        fullSubline = `${gTxt}${opsTxt}`;
+        subline = clip(fullSubline, 110);
+      } else if (t === "ledger_revised") {
+        fullSubline = `${d.reason || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""}`;
+        subline = clip(fullSubline, 100);
       } else if (t === "hypothesis_added") {
         fullSubline = `映射约束：${d.mapped_constraint || "—"}`;
         subline = fullSubline;
@@ -685,6 +711,7 @@ function renderTraceList() {
       : ["warn", "timed_out", "budget_blocked"].includes(node.status) ? "warn"
       : node.agent.startsWith("explorer") ? "explorer"
       : node.agent.startsWith("verifier") ? "verifier"
+      : node.agent === "mentor" ? "mentor"
       : "lead";
 
     const hasChildren = node.children && node.children.length > 0;

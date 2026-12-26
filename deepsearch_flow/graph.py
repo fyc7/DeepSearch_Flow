@@ -60,6 +60,11 @@ class FlowState(TypedDict, total=False):
     done: bool
     budget_reason: str
     lead_round: int
+    revision_log: list[dict[str, Any]]
+    mentor_reviews: list[dict[str, Any]]
+    mentor_guidance: str
+    mentor_drift_streak: int
+    mentor_last_status: str
 
 
 BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把原题拆成两部分，**严禁把自己的猜测混进硬约束里**：
@@ -121,7 +126,65 @@ LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
 {aliases_json}
 
 === 已登记引用索引 ===
-{citation_index}"""
+{citation_index}{mentor_block}"""
+
+MENTOR_WATCH_PROMPT = """你是站在系统外侧、冷静客观的**独立旁观老师（Mentor）**。你不亲自搜索网页，也不与执行者共享试错对话历史；你只依据下面这份干净的状态板做高维监控与动态账本修订。
+
+原题：{question}
+只读硬约束清单：
+{constraints_json}
+
+当前动态账本（待验 / 已确认 / 已搁置）：
+{hypotheses_json}
+
+已排除死胡同清单（rejected_clues）：
+{rejected_json}
+
+阶段压缩摘要：
+{summary_text}
+
+最近一轮工具/预算状态：第 {round_no} 轮，工具 {tool_calls}/{max_tools}
+最近登记引用（含标题与短引句）：
+{recent_citations}
+
+你的 3 项职责：
+1. **全局状态判断（`on_track`）**：
+   - `"on_track"`：正在稳步推进未证实硬约束，有正常探索空间；
+   - `"drifting"`：明显偏离原题主旨、陷入无关方向或错把弱证据当主链；
+   - `"stalled"`：原地打转，连续搜相似方向但无实质新增实证；
+   - `"ready_to_finish"`：全部核心硬约束基本已有直接原文支撑，可以准备收口。
+2. **精简引导（`guidance`）**：若为 `drifting` 或 `stalled`，用一句话指出最该调整的高维方向（例如换回哪个未探索的硬约束或哪类否定条件）；否则留空。
+3. **动态证据账本修订（`ledger_ops`，没有就输出 `[]`）**，严禁拍脑袋乱改，每项必须严格符合：
+   - `{{"op": "merge", "target_ids": ["H1","H2"], "new_claim": "合并后简洁陈述", "reason": "为何合并"}}`（仅合并已 confirmed/verified 且实体一致的碎片）
+   - `{{"op": "demote", "target_id": "H1", "reason": "怀疑推理跳步/主体错位/漏查否定条件的具体原因"}}`（把可疑伪确认退回待复核）
+   - `{{"op": "replace", "target_id": "H1", "new_claim": "更准确的新陈述", "citation_ids": ["C2"], "reason": "新原文更直接推翻旧表述"}}`（**必须附真实 `citation_ids`**）
+   - `{{"op": "rehabilitate", "pattern": "死胡同片段原词", "citation_ids": ["C3"], "reason": "新证据推翻了早先的误杀"}}`（**必须附真实 `citation_ids`**）
+
+严格只输出 JSON（不要 markdown 代码块）：
+{{"on_track": "on_track", "reason": "简短全局判断（≤100字）", "guidance": "", "ledger_ops": []}}"""
+
+MENTOR_ALIGN_PROMPT = """你是站在系统外侧的**独立终审老师**。请在不参考执行者试错辩解的情况下，冷静审查下面这份「待交卷答案」是否**真正回答了原题**、是否存在“伪确认”或推理跳步。
+
+原题：{question}
+期望答案格式：{answer_format}
+只读硬约束清单：
+{constraints_json}
+
+待交卷答案：{final_answer}
+待交卷推理：{rationale}
+提交的逐条核对表：
+{checklist_json}
+
+可用真实引用原文：
+{citations_text}
+
+严审 3 条：
+1. **答问类型与目标对齐**：最终答案是不是原题真正问的那个对象/类别/数值/名称？（若答成背景事实、过程年份或完全不同类别，必须判 `aligned: false`！）
+2. **伪确认与实体错位抽查**：有没有某条标 `verified` 的结论，实际上引用原文并没直接推出它（例如偷换主语、只证了一半、算错年代差）？
+3. **否定/排除条件检查**：若原题包含“不与/排除/非/除……外”等限定，提交证据是否真实核查了排除条件，而不是把“没提到”当成“不存在”？
+
+严格只输出 JSON（不要 markdown 代码块）：
+{{"aligned": true, "reason": "简短结论（≤120字）", "issues": [], "guidance": ""}}"""
 
 FINALIZE_PROMPT = """当前搜索已收口（可能因预算熔断）。请严格基于已有真实证据给出总结，**严禁猜测编造或强行把不匹配的实体/约束凑成因果关系**！
 
@@ -284,6 +347,130 @@ def _build_live_checklist(
     return out
 
 
+def apply_ledger_ops(
+    *,
+    ops: list[dict[str, Any]],
+    hypotheses: list[dict[str, Any]],
+    rejected_clues: list[dict[str, Any]],
+    citations: CitationRegistry,
+    round_no: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """受控执行动态证据账本的 4 类修订（merge / demote / replace / rehabilitate），无凭证严禁推翻或平反。"""
+    applied: list[dict[str, Any]] = []
+    if not ops:
+        return hypotheses, rejected_clues, applied
+
+    for raw in ops[:6]:
+        if not isinstance(raw, dict):
+            continue
+        op = str(raw.get("op") or "").strip().lower()
+        reason = str(raw.get("reason") or "").strip()[:200]
+        cids = [str(c).strip().upper() for c in (raw.get("citation_ids") or []) if str(c).strip()]
+
+        if op == "merge":
+            tids = [str(x).strip() for x in (raw.get("target_ids") or []) if str(x).strip()]
+            new_claim = str(raw.get("new_claim") or "").strip()[:260]
+            if len(tids) < 2 or not new_claim:
+                continue
+            targets = [h for h in hypotheses if h.get("id") in tids and h.get("status") == "verified"]
+            if len(targets) < 2:
+                continue
+            union_cids: list[str] = []
+            for h in targets:
+                for c in (h.get("citation_ids") or []):
+                    cu = str(c).strip().upper()
+                    if cu and cu not in union_cids:
+                        union_cids.append(cu)
+            keep_id = targets[0]["id"]
+            drop_ids = {h["id"] for h in targets[1:]}
+            targets[0]["claim"] = new_claim
+            targets[0]["citation_ids"] = union_cids
+            targets[0]["evidence"] = f"已合并 {', '.join(h['id'] for h in targets)}：{reason or new_claim}"[:240]
+            hypotheses = [h for h in hypotheses if h.get("id") not in drop_ids]
+            applied.append(
+                {
+                    "round": round_no,
+                    "op": "merge",
+                    "target_ids": [h["id"] for h in targets],
+                    "kept_id": keep_id,
+                    "new_claim": new_claim,
+                    "citation_ids": union_cids,
+                    "reason": reason,
+                }
+            )
+
+        elif op == "demote":
+            tid = str(raw.get("target_id") or "").strip()
+            target = next((h for h in hypotheses if h.get("id") == tid and h.get("status") == "verified"), None)
+            if target is None or not reason:
+                continue
+            old_claim = str(target.get("claim") or "")
+            target["status"] = "pending"
+            target["retry_priority"] = True
+            target["attempts"] = min(int(target.get("attempts") or 0), max(0, int(target.get("max_attempts") or 3) - 1))
+            target["evidence"] = f"[老师标疑退回待复核] {reason}"[:240]
+            applied.append(
+                {
+                    "round": round_no,
+                    "op": "demote",
+                    "target_id": tid,
+                    "old_claim": old_claim,
+                    "citation_ids": list(target.get("citation_ids") or []),
+                    "reason": reason,
+                }
+            )
+
+        elif op == "replace":
+            tid = str(raw.get("target_id") or "").strip()
+            new_claim = str(raw.get("new_claim") or "").strip()[:260]
+            if not tid or not new_claim or not citations.has_valid_citations(cids):
+                continue
+            target = next((h for h in hypotheses if h.get("id") == tid), None)
+            if target is None:
+                continue
+            old_claim = str(target.get("claim") or "")
+            target["claim"] = new_claim
+            target["status"] = "verified"
+            target["citation_ids"] = list(dict.fromkeys(cids))
+            target["retry_priority"] = False
+            target["evidence"] = f"[老师凭新证替换] {reason or new_claim}"[:240]
+            citations.mark_verified(cids)
+            applied.append(
+                {
+                    "round": round_no,
+                    "op": "replace",
+                    "target_id": tid,
+                    "old_claim": old_claim,
+                    "new_claim": new_claim,
+                    "citation_ids": list(dict.fromkeys(cids)),
+                    "reason": reason,
+                }
+            )
+
+        elif op == "rehabilitate":
+            pat = str(raw.get("pattern") or "").strip()
+            if not pat or not citations.has_valid_citations(cids):
+                continue
+            idx = next(
+                (i for i, rc in enumerate(rejected_clues) if pat.lower() in str(rc.get("pattern") or "").lower() or str(rc.get("pattern") or "").lower() in pat.lower()),
+                None,
+            )
+            if idx is None:
+                continue
+            removed = rejected_clues.pop(idx)
+            applied.append(
+                {
+                    "round": round_no,
+                    "op": "rehabilitate",
+                    "pattern": str(removed.get("pattern") or pat),
+                    "citation_ids": list(dict.fromkeys(cids)),
+                    "reason": reason,
+                }
+            )
+
+    return hypotheses, rejected_clues, applied
+
+
 def _emit_progress_snapshot(
     *,
     emitter: TraceEmitter,
@@ -294,6 +481,8 @@ def _emit_progress_snapshot(
     budget: BudgetGuard,
     tokens: TokenTotals,
     metrics: dict[str, int],
+    revision_log: Optional[list[dict[str, Any]]] = None,
+    mentor_reviews: Optional[list[dict[str, Any]]] = None,
 ) -> None:
     hard_constraints = brief_dict.get("hard_constraints") or []
     checklist = _build_live_checklist(hard_constraints, hypotheses, existing_checklist)
@@ -307,6 +496,8 @@ def _emit_progress_snapshot(
             "constraint_checklist": checklist,
             "hypotheses": hypotheses,
             "rejected_clues": rejected_clues,
+            "revision_log": revision_log or [],
+            "mentor_reviews": mentor_reviews or [],
             "lead_steps": budget.lead_steps,
             "total_tool_calls": budget.tool_calls,
             "subagent_runs": metrics["subagent_runs"],
@@ -393,6 +584,11 @@ def serialize_checkpoint_state(
         "dangling_repairs": dangling_repairs,
         "source_error_events": source_error_events,
         "hypothesis_checks": hypothesis_checks,
+        "revision_log": state.get("revision_log") or [],
+        "mentor_reviews": state.get("mentor_reviews") or [],
+        "mentor_guidance": state.get("mentor_guidance", ""),
+        "mentor_drift_streak": int(state.get("mentor_drift_streak", 0)),
+        "mentor_last_status": state.get("mentor_last_status", ""),
     }
 
 
@@ -401,6 +597,7 @@ def build_flow_runtime(
     cfg: FlowConfig,
     lead_llm: Any,
     flash_llm: Any,
+    mentor_llm: Optional[Any] = None,
     searcher: Any,
     fetcher: Any,
     skills: SkillRegistry,
@@ -428,9 +625,185 @@ def build_flow_runtime(
         submit_answer_schema_tool,
     ]
     lead_with_tools = lead_llm.bind_tools(lead_tools_schema)
+    mentor_model = mentor_llm if mentor_llm is not None else lead_llm
 
     def _add_tokens(usage: dict[str, int]) -> None:
         tokens.add(usage)
+
+    async def _run_mentor_align(
+        *,
+        question: str,
+        brief_dict: dict[str, Any],
+        final_answer: str,
+        rationale: str,
+        norm_checks: list[dict[str, Any]],
+        round_no: int,
+    ) -> tuple[bool, list[str], str, str]:
+        tm = time.perf_counter()
+        cit_text = "\n".join(
+            f"[{c.id}] {'✓' if c.verified else '·'} {c.title} | {c.quote[:180]}"
+            for c in citations.all_records()[-32:]
+        ) or "（无引用）"
+        prompt = MENTOR_ALIGN_PROMPT.format(
+            question=question,
+            answer_format=brief_dict.get("answer_format") or "短客观答案",
+            constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2),
+            final_answer=final_answer,
+            rationale=rationale,
+            checklist_json=json.dumps(norm_checks, ensure_ascii=False, indent=2),
+            citations_text=cit_text,
+        )
+        try:
+            resp = await mentor_model.ainvoke([HumanMessage(content=prompt)])
+            _add_tokens(extract_token_usage(resp))
+            obj = _parse_json_dict(str(getattr(resp, "content", "") or ""))
+            if not isinstance(obj, dict):
+                raise ValueError("non-json mentor align output")
+            aligned = bool(obj.get("aligned", True))
+            m_reason = str(obj.get("reason") or "").strip()[:200]
+            m_issues = [str(x).strip() for x in (obj.get("issues") or []) if str(x).strip()][:5]
+            m_guidance = str(obj.get("guidance") or "").strip()[:200]
+        except Exception as exc:
+            emitter.emit(
+                "mentor_review",
+                span_id=f"mentor_align_r{round_no}",
+                parent_id="lead",
+                agent="mentor",
+                title=f"终审老师跳过（解析/调用异常: {type(exc).__name__}）",
+                status="warn",
+                elapsed_ms=int((time.perf_counter() - tm) * 1000),
+                data={"phase": "final_align", "aligned": True, "reason": str(exc)[:160], "guidance": ""},
+            )
+            return True, [], "", ""
+        emitter.emit(
+            "mentor_review",
+            span_id=f"mentor_align_r{round_no}",
+            parent_id="lead",
+            agent="mentor",
+            title=f"老师终审 · {'答问对齐通过 ✓' if aligned else '拦截驳回 ✗'}",
+            status="ok" if aligned else "warn",
+            elapsed_ms=int((time.perf_counter() - tm) * 1000),
+            data={
+                "phase": "final_align",
+                "round": round_no,
+                "aligned": aligned,
+                "reason": m_reason,
+                "issues": m_issues,
+                "guidance": m_guidance,
+            },
+        )
+        return aligned, m_issues, m_guidance, m_reason
+
+    async def _run_mentor_watch(
+        *,
+        question: str,
+        brief_dict: dict[str, Any],
+        hypotheses: list[dict[str, Any]],
+        rejected_clues: list[dict[str, Any]],
+        summary_text: str,
+        round_no: int,
+        prev_streak: int,
+    ) -> tuple[str, str, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        tm = time.perf_counter()
+        recent_cits = "\n".join(
+            f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:40]} | {c.quote[:140]}"
+            for c in citations.all_records()[-16:]
+        ) or "（暂无新引用）"
+        prompt = MENTOR_WATCH_PROMPT.format(
+            question=question,
+            constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2),
+            hypotheses_json=json.dumps(hypotheses, ensure_ascii=False, indent=2),
+            rejected_json=json.dumps(rejected_clues, ensure_ascii=False, indent=2),
+            summary_text=summary_text or "（暂无）",
+            round_no=round_no,
+            tool_calls=budget.tool_calls,
+            max_tools=cfg.guardrails.max_total_tool_calls,
+            recent_citations=recent_cits,
+        )
+        try:
+            resp = await mentor_model.ainvoke([HumanMessage(content=prompt)])
+            _add_tokens(extract_token_usage(resp))
+            obj = _parse_json_dict(str(getattr(resp, "content", "") or ""))
+            if not isinstance(obj, dict):
+                raise ValueError("non-json mentor watch output")
+        except Exception as exc:
+            rec = {
+                "round": round_no,
+                "phase": "watch",
+                "on_track": "on_track",
+                "streak": 0,
+                "intervened": False,
+                "reason": f"旁观解析跳过: {type(exc).__name__}",
+                "guidance": "",
+                "applied_ops": [],
+            }
+            return "on_track", "", 0, hypotheses, rejected_clues, [], rec
+
+        raw_status = str(obj.get("on_track") or "on_track").strip().lower()
+        on_track = raw_status if raw_status in ("on_track", "drifting", "stalled", "ready_to_finish") else "on_track"
+        m_reason = str(obj.get("reason") or "").strip()[:200]
+        raw_guidance = str(obj.get("guidance") or "").strip()[:220]
+        raw_ops = obj.get("ledger_ops") or []
+
+        hypotheses, rejected_clues, applied = apply_ledger_ops(
+            ops=raw_ops if isinstance(raw_ops, list) else [],
+            hypotheses=hypotheses,
+            rejected_clues=rejected_clues,
+            citations=citations,
+            round_no=round_no,
+        )
+        for op_rec in applied:
+            op_map = {"merge": "合并简化", "demote": "标疑降级", "replace": "替换修正", "rehabilitate": "平反解封"}
+            tgt = op_rec.get("target_id") or "+".join(op_rec.get("target_ids") or []) or op_rec.get("pattern") or ""
+            emitter.emit(
+                "ledger_revised",
+                span_id=f"rev_r{round_no}_{op_rec['op']}_{abs(hash(tgt)) % 9999}",
+                parent_id=f"mentor_r{round_no}",
+                agent="mentor",
+                title=f"账本修订 · {op_map.get(op_rec['op'], op_rec['op'])} {tgt}",
+                status="warn" if op_rec["op"] in ("demote", "replace") else "ok",
+                data=op_rec,
+            )
+
+        # 留足探索空间：只在连续 2 轮偏离/停滞（streak >= 2）时才真正向 Lead 注入方向干预
+        new_streak = (prev_streak + 1) if on_track in ("drifting", "stalled") else 0
+        intervened = new_streak >= 2
+        effective_guidance = raw_guidance if intervened else ""
+        if on_track == "on_track":
+            title_lbl = f"老师旁观 R{round_no} · 在轨 ✓"
+            ev_status = "ok"
+        elif on_track == "ready_to_finish":
+            title_lbl = f"老师旁观 R{round_no} · 可准备收口 ✓"
+            ev_status = "ok"
+        elif intervened:
+            title_lbl = f"老师旁观 R{round_no} · 介入纠偏 ({new_streak}/2) ⚠"
+            ev_status = "warn"
+        else:
+            title_lbl = f"老师旁观 R{round_no} · 观察中 ({new_streak}/2) 暂不干预"
+            ev_status = "muted"
+
+        rec = {
+            "round": round_no,
+            "phase": "watch",
+            "on_track": on_track,
+            "streak": new_streak,
+            "intervened": intervened,
+            "reason": m_reason,
+            "guidance": effective_guidance,
+            "observed_guidance": raw_guidance if not intervened else "",
+            "applied_ops": applied,
+        }
+        emitter.emit(
+            "mentor_review",
+            span_id=f"mentor_r{round_no}",
+            parent_id="lead",
+            agent="mentor",
+            title=title_lbl + (f" · 修订{len(applied)}笔" if applied else ""),
+            status=ev_status,
+            elapsed_ms=int((time.perf_counter() - tm) * 1000),
+            data=rec,
+        )
+        return on_track, effective_guidance, new_streak, hypotheses, rejected_clues, applied, rec
 
     def _checkpoint(step_name: str, state: FlowState, next_node: str) -> None:
         payload = serialize_checkpoint_state(
@@ -574,6 +947,8 @@ def build_flow_runtime(
             key=lambda h: (0 if (h.get("status") == "pending" and h.get("retry_priority")) else (1 if h.get("status") == "pending" else 2)),
         )
         cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
+        mg = (state.get("mentor_guidance") or "").strip()
+        mentor_block = f"\n\n=== 外侧老师纠偏提醒（连续偏离触发）===\n{mg}\n请优先评估并回应上述方向建议（或用新证据说明为何坚持原方向）。" if mg else ""
         sys_msg = SystemMessage(
             content=LEAD_SYSTEM.format(
                 max_conc=cfg.guardrails.max_subagent_concurrency,
@@ -584,6 +959,7 @@ def build_flow_runtime(
                 summary_text=summary_text or "（暂无）",
                 aliases_json=json.dumps(state.get("known_aliases") or {}, ensure_ascii=False),
                 citation_index="\n".join(cit_lines) or "（暂无引用）",
+                mentor_block=mentor_block,
             )
         )
         resp = await lead_with_tools.ainvoke([sys_msg] + messages)
@@ -648,6 +1024,11 @@ def build_flow_runtime(
         brief_dict = dict(state.get("brief") or {})
         hypotheses = [dict(h) for h in (state.get("hypotheses") or [])]
         rejected_clues = [dict(rc) for rc in (state.get("rejected_clues") or [])]
+        revision_log = list(state.get("revision_log") or [])
+        mentor_reviews = list(state.get("mentor_reviews") or [])
+        mentor_guidance = str(state.get("mentor_guidance") or "")
+        mentor_drift_streak = int(state.get("mentor_drift_streak") or 0)
+        mentor_last_status = str(state.get("mentor_last_status") or "")
 
         def _record_rejected(entry: Optional[dict[str, Any]]) -> None:
             if not entry:
@@ -731,6 +1112,24 @@ def build_flow_runtime(
                     required_constraints=hard_c,
                 )
                 has_budget, _ = budget.check()
+                # P0 过关后，再由外侧独立老师做“答问对齐 + 伪确认/否定条件”硬终审
+                if is_complete and has_budget:
+                    aligned, m_issues, m_guidance, m_reason = await _run_mentor_align(
+                        question=state["question"],
+                        brief_dict=brief_dict,
+                        final_answer=cand_answer,
+                        rationale=cand_rat,
+                        norm_checks=norm_checks,
+                        round_no=round_no,
+                    )
+                    mentor_reviews.append(
+                        {"round": round_no, "phase": "final_align", "aligned": aligned, "reason": m_reason, "issues": m_issues, "guidance": m_guidance}
+                    )
+                    if not aligned:
+                        is_complete = False
+                        issues.extend(m_issues or [f"外侧老师终审驳回：{m_reason or '答案与原题要求未严格对齐'}"])
+                        if m_guidance:
+                            mentor_guidance = m_guidance
                 if not is_complete and has_budget:
                     emitter.emit(
                         "middleware_block",
@@ -1003,11 +1402,38 @@ def build_flow_runtime(
                         data={"hypothesis_id": h["id"], "hits": hits[:5]},
                     )
         brief_dict["hypotheses"] = hypotheses
+        # 全程旁观老师：每轮 Lead 结束安静看一眼（上下文隔离），仅连续 2 轮偏离/停滞才注入方向干预
+        if not done_flag:
+            (
+                mentor_last_status,
+                mentor_guidance,
+                mentor_drift_streak,
+                hypotheses,
+                rejected_clues,
+                applied_ops,
+                watch_rec,
+            ) = await _run_mentor_watch(
+                question=state["question"],
+                brief_dict=brief_dict,
+                hypotheses=hypotheses,
+                rejected_clues=rejected_clues,
+                summary_text=state.get("summary_text") or "",
+                round_no=round_no,
+                prev_streak=mentor_drift_streak,
+            )
+            brief_dict["hypotheses"] = hypotheses
+            revision_log.extend(applied_ops)
+            mentor_reviews.append(watch_rec)
         messages.extend(new_tool_msgs)
         out: dict[str, Any] = {
             "brief": brief_dict,
             "hypotheses": hypotheses,
             "rejected_clues": rejected_clues,
+            "revision_log": revision_log,
+            "mentor_reviews": mentor_reviews,
+            "mentor_guidance": mentor_guidance,
+            "mentor_drift_streak": mentor_drift_streak,
+            "mentor_last_status": mentor_last_status,
             "messages": messages,
             "known_aliases": known_aliases,
             "subagent_results": sub_results,
@@ -1032,6 +1458,8 @@ def build_flow_runtime(
             budget=budget,
             tokens=tokens,
             metrics=metrics,
+            revision_log=revision_log,
+            mentor_reviews=mentor_reviews,
         )
         return out
 
@@ -1089,6 +1517,23 @@ def build_flow_runtime(
             min_constraints=min_c,
             required_constraints=hard_constraints,
         )
+        mentor_reviews_fin = list(state.get("mentor_reviews") or [])
+        if ans:
+            aligned, m_issues, m_guidance, m_reason = await _run_mentor_align(
+                question=state["question"],
+                brief_dict=brief_dict,
+                final_answer=ans,
+                rationale=rat,
+                norm_checks=norm_checks,
+                round_no=int(state.get("lead_round", 0)),
+            )
+            mentor_reviews_fin.append(
+                {"round": int(state.get("lead_round", 0)), "phase": "final_align", "aligned": aligned, "reason": m_reason, "issues": m_issues, "guidance": m_guidance}
+            )
+            if not aligned:
+                is_complete = False
+                issues.extend(m_issues or [f"外侧老师终审未通过：{m_reason}"])
+                rat = (rat + f"\n[外侧老师终审提示] {m_reason}").strip()
         emitter.emit(
             "node_end",
             span_id="finalize",
@@ -1111,6 +1556,7 @@ def build_flow_runtime(
             "citation_ids": cids,
             "constraint_checklist": norm_checks,
             "chain_complete": is_complete,
+            "mentor_reviews": mentor_reviews_fin,
         }
 
     def _route_after_lead(state: FlowState) -> str:
@@ -1157,4 +1603,9 @@ def restore_state_from_checkpoint(cp: dict[str, Any]) -> FlowState:
         done=bool(cp.get("done", False)),
         budget_reason=cp.get("budget_reason", ""),
         lead_round=int(cp.get("lead_round", 0)),
+        revision_log=cp.get("revision_log") or [],
+        mentor_reviews=cp.get("mentor_reviews") or [],
+        mentor_guidance=cp.get("mentor_guidance", ""),
+        mentor_drift_streak=int(cp.get("mentor_drift_streak", 0)),
+        mentor_last_status=cp.get("mentor_last_status", ""),
     )

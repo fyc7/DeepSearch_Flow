@@ -7,7 +7,7 @@ from langchain_core.messages import AIMessage
 
 from deepsearch_flow.config import FlowConfig, GuardrailConfig, ModelSpec, RetrievalConfig
 from deepsearch_flow.events import TraceEmitter, load_trace_events
-from deepsearch_flow.graph import validate_evidence_chain
+from deepsearch_flow.graph import apply_ledger_ops, validate_evidence_chain
 from deepsearch_flow.middlewares import BudgetGuard
 from deepsearch_flow.runner import execute_run
 from deepsearch_flow.schemas import Document, HypothesisItem, ResearchBrief, SearchResult
@@ -204,6 +204,14 @@ def test_evidence_chain_gate():
     assert any(x["status"] == "unverified" and x["constraint"] == "约束B必须核验的最终目标" for x in norm_shrunk)
 
 
+class _FakeMentorOk:
+    async def ainvoke(self, messages):
+        text = "\n".join(str(getattr(m, "content", "")) for m in messages)
+        if "独立终审老师" in text:
+            return AIMessage(content='{"aligned":true,"reason":"答问一致","issues":[],"guidance":""}')
+        return AIMessage(content='{"on_track":"on_track","reason":"正常推进","guidance":"","ledger_ops":[]}')
+
+
 async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path: Path):
     cfg = FlowConfig(
         lead_model=ModelSpec(model="fake-lead", api_key="k", base_url="http://x"),
@@ -226,6 +234,7 @@ async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path
         run_id="base_run",
         lead_llm=_FakeBoundLead(),
         flash_llm=_FakeFlash(),
+        mentor_llm=_FakeMentorOk(),
         searcher=searcher,
         fetcher=_FakeFetcher(),
     )
@@ -261,6 +270,7 @@ async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path
         resume_checkpoint_step="02_after_lead_r1",
         lead_llm=_FakeResumeLead(),
         flash_llm=_FakeFlash(),
+        mentor_llm=_FakeMentorOk(),
         searcher=searcher,
         fetcher=_FakeFetcher(),
     )
@@ -413,3 +423,110 @@ async def test_partial_commit_splits_deferred_child(tmp_path: Path):
     assert updated.status == "verified" and "Arpad Elo" in updated.claim
     assert rej is None
     assert child is not None and child["status"] == "deferred" and "Riot Games" in child["claim"]
+
+
+async def test_mentor_watch_drift_streak_align_gate_and_ledger_revisions(tmp_path: Path):
+    """验证 v0.7.0：① 动态账本 4 操作（无凭证拒改）；② 连续 2 轮偏离才干预；③ 终审对齐驳回并放行重试。"""
+    reg = CitationRegistry()
+    reg.add(url="https://example.com/1", title="S1", quote="fact 1", source_agent="verifier:1", verified=True)
+    reg.add(url="https://example.com/2", title="S2", quote="fact 2", source_agent="verifier:1", verified=True)
+
+    hyps = [
+        {"id": "H1", "claim": "作者甲", "status": "verified", "citation_ids": ["C1"], "attempts": 1, "max_attempts": 3},
+        {"id": "H2", "claim": "年代乙", "status": "verified", "citation_ids": ["C2"], "attempts": 1, "max_attempts": 3},
+        {"id": "H3", "claim": "可疑结论", "status": "verified", "citation_ids": ["C1"], "attempts": 3, "max_attempts": 3},
+    ]
+    rej = [{"pattern": "旧误杀方向", "reason": "误判", "citation_ids": ["C1"], "source": "H9"}]
+
+    # 无效凭证必须拦截 replace 与 rehabilitate
+    hyps, rej, blocked_ops = apply_ledger_ops(
+        ops=[
+            {"op": "replace", "target_id": "H3", "new_claim": "新结论", "citation_ids": ["C99"], "reason": "假凭证"},
+            {"op": "rehabilitate", "pattern": "旧误杀", "citation_ids": [], "reason": "无凭证"},
+        ],
+        hypotheses=hyps, rejected_clues=rej, citations=reg, round_no=1,
+    )
+    assert blocked_ops == [] and len(rej) == 1 and hyps[2]["claim"] == "可疑结论"
+
+    # 合法 4 操作全部生效且保留审计记录
+    hyps, rej, ok_ops = apply_ledger_ops(
+        ops=[
+            {"op": "merge", "target_ids": ["H1", "H2"], "new_claim": "作者甲于年代乙", "reason": "同实体合并"},
+            {"op": "demote", "target_id": "H3", "reason": "怀疑实体错位"},
+            {"op": "replace", "target_id": "H3", "new_claim": "修正后结论", "citation_ids": ["C2"], "reason": "新原文更直接"},
+            {"op": "rehabilitate", "pattern": "旧误杀", "citation_ids": ["C2"], "reason": "新证平反"},
+        ],
+        hypotheses=hyps, rejected_clues=rej, citations=reg, round_no=2,
+    )
+    assert [x["op"] for x in ok_ops] == ["merge", "demote", "replace", "rehabilitate"]
+    assert rej == []
+    h_map = {h["id"]: h for h in hyps}
+    assert "H2" not in h_map and set(h_map["H1"]["citation_ids"]) == {"C1", "C2"}
+    assert h_map["H3"]["claim"] == "修正后结论" and h_map["H3"]["status"] == "verified"
+
+    # 端到端测试：第 1 轮 drifting 不干预 Lead；第 2 轮 drifting 才注入引导；首次交卷被终审驳回，二次放行
+    seen_lead_prompts: list[str] = []
+
+    class _LeadForMentor:
+        def __init__(self):
+            self.n = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.n += 1
+            seen_lead_prompts.append(str(messages[0].content))
+            if self.n == 1:
+                return AIMessage(content='{"core_question":"测试问题","answer_format":"名词","hard_constraints":["条件A"],"hypotheses":[{"id":"H1","claim":"猜想1","mapped_constraint":"条件A"}],"plan_steps":["p"],"done_criteria":["d"]}')
+            if self.n in (2, 3):
+                return AIMessage(content="", tool_calls=[{"id": f"vh_{self.n}", "name": "verify_hypothesis", "args": {"hypothesis_id": "H1"}}])
+            ans = "错误背景" if self.n == 4 else "目标答案"
+            return AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": f"sub_{self.n}", "name": "submit_answer",
+                    "args": {
+                        "final_answer": ans, "rationale": "ok", "citation_ids": ["C1"],
+                        "constraint_checklist": [{"constraint": "条件A", "status": "verified", "evidence": "ok", "citation_id": "C1"}],
+                    },
+                }],
+            )
+
+    class _MentorScripted:
+        def __init__(self):
+            self.watch_n = 0
+            self.align_n = 0
+
+        async def ainvoke(self, messages):
+            text = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            if "独立终审老师" in text:
+                self.align_n += 1
+                if self.align_n == 1:
+                    return AIMessage(content='{"aligned":false,"reason":"答非所问","issues":["未回答目标名词"],"guidance":"请直接回答目标名词"}')
+                return AIMessage(content='{"aligned":true,"reason":"对齐通过","issues":[],"guidance":""}')
+            self.watch_n += 1
+            return AIMessage(content='{"on_track":"drifting","reason":"偏离主线","guidance":"改查另一端独立约束","ledger_ops":[]}')
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        guardrails=GuardrailConfig(max_total_steps=10, max_total_tool_calls=20),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    searcher = MultiSourceSearcher([_FakeSearcher([SearchResult(title="T", url="https://example.com/a", snippet="s", source="fake")])])
+    summary = await execute_run(
+        cfg=cfg, question="测试问题", question_id="QT", ground_truth="目标答案", run_id="mentor_test",
+        lead_llm=_LeadForMentor(), flash_llm=_FakeFlash(), mentor_llm=_MentorScripted(),
+        searcher=searcher, fetcher=_FakeFetcher(),
+    )
+    assert summary.status == "completed" and summary.final_answer == "目标答案" and summary.chain_complete is True
+    # n=2 (R1) 无干预；n=3 (R2, streak=1) 仍不干预！n=4 (R3, streak=2) 才注入纠偏提醒
+    assert "外侧老师纠偏提醒" not in seen_lead_prompts[2]
+    assert "外侧老师纠偏提醒" in seen_lead_prompts[3]
+    assert "改查另一端独立约束" in seen_lead_prompts[3]
+    evs = load_trace_events(RunWorkspace(cfg.runs_dir, "mentor_test").trace_path)
+    align_evs = [e for e in evs if e.get("type") == "mentor_review" and e["data"].get("phase") == "final_align"]
+    assert [e["data"]["aligned"] for e in align_evs] == [False, True]

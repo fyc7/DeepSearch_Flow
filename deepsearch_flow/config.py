@@ -85,6 +85,7 @@ class RetrievalConfig:
 class FlowConfig:
     lead_model: ModelSpec
     flash_model: ModelSpec
+    mentor_model: Optional[ModelSpec] = None
     guardrails: GuardrailConfig = field(default_factory=GuardrailConfig)
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     runs_dir: Path = PROJECT_ROOT / "runs"
@@ -150,10 +151,20 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
         jina_api_key=_env("JINA_API_KEY", ""),
         hyp_escalate_to_verifier=_env_bool("HYP_ESCALATE_TO_VERIFIER", True),
     )
+    mentor_model = ModelSpec(
+        model=_env("MENTOR_MODEL", lead_model.model),
+        api_key=_env("MENTOR_API_KEY", lead_model.api_key),
+        base_url=_env("MENTOR_BASE_URL", lead_model.base_url),
+        temperature=_env_float("MENTOR_TEMPERATURE", lead_model.temperature),
+        enable_thinking=_env_bool("MENTOR_ENABLE_THINKING", lead_model.enable_thinking),
+        timeout_s=_env_float("MENTOR_TIMEOUT_S", lead_model.timeout_s),
+        max_tokens=_env_int("MENTOR_MAX_TOKENS", lead_model.max_tokens),
+    )
     runs_dir = Path(_env("DEEPSEARCH_FLOW_RUNS_DIR", str(PROJECT_ROOT / "runs")))
     return FlowConfig(
         lead_model=lead_model,
         flash_model=flash_model,
+        mentor_model=mentor_model,
         guardrails=guardrails,
         retrieval=retrieval,
         runs_dir=runs_dir,

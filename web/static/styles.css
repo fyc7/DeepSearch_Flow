@@ -255,6 +255,7 @@ body {
 .b-run { background: var(--accent-bg); color: var(--accent); }
 .b-exp { background: var(--explorer-bg); color: var(--explorer); }
 .b-ver { background: var(--verifier-bg); color: var(--verifier); }
+.b-men { background: #ecfeff; color: #0e7490; border: 1px solid #a5f3fc; }
 
 /* ── Center Header & Waterfall ── */
 .run-header {
@@ -463,6 +464,19 @@ body {
 .review-text { word-break: break-word; }
 .review-text code { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-muted); }
 .review-empty { font-size: 11px; color: var(--text-muted); }
+.rev-strip {
+  font-size: 11px;
+  color: #0e7490;
+  background: #ecfeff;
+  border: 1px solid #a5f3fc;
+  border-radius: 6px;
+  padding: 5px 8px;
+  margin-bottom: 7px;
+  line-height: 1.45;
+  max-height: 76px;
+  overflow-y: auto;
+}
+.wf-bar.mentor { background: #0891b2; }
 .trace-title-cell { display: flex; align-items: center; gap: 7px; min-width: 0; }
 .trace-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
 
