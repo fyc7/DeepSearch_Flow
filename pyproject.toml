@@ -1,0 +1,30 @@
+[project]
+name = "deepsearch-flow"
+version = "0.1.0"
+description = "Slimmed-down DeerFlow 2.2 x DeepSearch multi-hop web research framework with LangGraph, onion middlewares, progressive skills, and a 3-pane Trace UI."
+requires-python = ">=3.11"
+dependencies = [
+    "langgraph>=1.0",
+    "langchain-core>=1.0",
+    "langchain-openai>=1.0",
+    "pydantic>=2.0",
+    "httpx[http2]>=0.27",
+    "beautifulsoup4>=4.12",
+    "pypdf>=4.0",
+    "python-dotenv>=1.0",
+    "PyYAML>=6.0",
+    "ddgs>=9.0",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

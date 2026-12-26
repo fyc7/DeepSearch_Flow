@@ -1,0 +1,276 @@
+# -*- coding: utf-8 -*-
+"""抓取工具（迁移自 DeepSearch_Agent 并补充 fetcher/quality 元信息）：
+- 智能中文编码识别（HTTP/meta/utf-8/gb18030）
+- 质检回退：Simple -> Jina(direct) -> Jina(browser)
+- PDF 提取 + 按 query 切块选段
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import re
+from typing import Optional
+from urllib.parse import urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+
+from ..config import RetrievalConfig
+from ..schemas import Document
+
+DEFAULT_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+}
+
+ANTIBOT_MARKERS = (
+    "just a moment...",
+    "enable javascript and cookies",
+    "checking your browser",
+    "access denied",
+    "attention required! | cloudflare",
+    "请开启javascript",
+    "安全验证",
+)
+
+
+def _clean_text(text: str) -> str:
+    text = re.sub(r"\s+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r"[ \t]{2,}", " ", text)
+    return text.strip()
+
+
+def _decode_html_bytes(resp: httpx.Response) -> str:
+    raw = resp.content or b""
+    if not raw:
+        return ""
+    declared: list[str] = []
+    ct = (resp.headers.get("content-type") or "").lower()
+    m_ct = re.search(r"charset=([a-zA-Z0-9_-]+)", ct)
+    if m_ct:
+        declared.append(m_ct.group(1).lower())
+    head_ascii = raw[:4096].decode("ascii", errors="ignore")
+    m_meta = re.search(r"charset=['\"]?\s*([a-zA-Z0-9_-]+)", head_ascii, flags=re.IGNORECASE)
+    if m_meta:
+        declared.append(m_meta.group(1).lower())
+    if resp.encoding:
+        declared.append(resp.encoding.lower())
+    candidates: list[str] = []
+    for enc in declared + ["utf-8", "gb18030"]:
+        norm = "gb18030" if enc in ("gbk", "gb2312", "gb-2312", "gb_2312") else enc
+        if norm and norm not in candidates:
+            candidates.append(norm)
+    best_text = ""
+    best_bad = len(raw) + 1
+    for enc in candidates:
+        try:
+            decoded = raw.decode(enc)
+            if "\ufffd" not in decoded:
+                return decoded
+        except Exception:
+            try:
+                decoded = raw.decode(enc, errors="replace")
+                bad = decoded.count("\ufffd")
+                if bad < best_bad:
+                    best_bad = bad
+                    best_text = decoded
+            except Exception:
+                continue
+    return best_text or raw.decode("utf-8", errors="replace")
+
+
+def _is_low_quality(content: str, min_chars: int = 80) -> tuple[bool, str]:
+    txt = (content or "").strip()
+    if not txt:
+        return True, "empty_body"
+    bad_cnt = txt.count("\ufffd")
+    if bad_cnt >= 3 and (bad_cnt / max(1, len(txt))) > 0.02:
+        return True, f"mojibake({bad_cnt})"
+    low = txt.lower()
+    if len(txt) < 600 and any(m in low for m in ANTIBOT_MARKERS):
+        return True, "antibot_shell"
+    if len(txt) < min_chars:
+        return True, f"short_shell({len(txt)}c)"
+    return False, "ok"
+
+
+def _chunk_text(text: str, chunk_size: int = 800, overlap: int = 120) -> list[str]:
+    if not text:
+        return []
+    chunk_size = max(200, chunk_size)
+    overlap = max(0, min(overlap, chunk_size // 2))
+    step = chunk_size - overlap
+    chunks: list[str] = []
+    for i in range(0, len(text), step):
+        chunks.append(text[i : i + chunk_size])
+        if i + chunk_size >= len(text):
+            break
+    return chunks
+
+
+def _extract_query_passages(
+    text: str,
+    query: Optional[str],
+    top_k: int = 4,
+    chunk_size: int = 800,
+    overlap: int = 120,
+) -> str:
+    if not query or not query.strip() or not text:
+        return text
+    chunks = _chunk_text(text, chunk_size=chunk_size, overlap=overlap)
+    if len(chunks) <= top_k:
+        return text
+    terms = [t.strip().lower() for t in re.split(r"[\s,;，。！？:：()\[\]{}\"'`]+", query) if len(t.strip()) >= 2]
+    if not terms:
+        return text
+    scored = []
+    for idx, ch in enumerate(chunks):
+        low = ch.lower()
+        score = sum(1 for t in terms if t in low)
+        scored.append((score, idx, ch))
+    scored.sort(key=lambda x: (x[0], -x[1]), reverse=True)
+    picked = [c for s, _, c in scored[: max(1, top_k)] if s > 0]
+    if not picked:
+        return text
+    return _clean_text("\n\n".join(picked))
+
+
+def _headers(url: str) -> dict[str, str]:
+    h = dict(DEFAULT_BROWSER_HEADERS)
+    parsed = urlparse(url)
+    if parsed.scheme and parsed.netloc:
+        h["Referer"] = f"{parsed.scheme}://{parsed.netloc}"
+    return h
+
+
+class SimpleFetcher:
+    def __init__(self, cfg: RetrievalConfig):
+        self.cfg = cfg
+        self.name = "simple"
+
+    async def fetch(self, url: str, query: Optional[str] = None) -> Document:
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"invalid_url_scheme: {url[:60]}")
+        timeout = httpx.Timeout(connect=min(10.0, self.cfg.fetch_timeout_s), read=self.cfg.fetch_timeout_s, write=self.cfg.fetch_timeout_s, pool=self.cfg.fetch_timeout_s)
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True, http2=True) as client:
+            resp = await client.get(url, headers=_headers(url))
+            resp.raise_for_status()
+            ct = (resp.headers.get("content-type") or "").lower()
+            if "pdf" in ct or url.lower().endswith(".pdf"):
+                return await asyncio.to_thread(self._parse_pdf, url, resp.content)
+            html = _decode_html_bytes(resp)
+        soup = BeautifulSoup(html, "html.parser")
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        title = soup.title.string.strip() if soup.title and soup.title.string else ""
+        text = _clean_text(soup.get_text("\n"))
+        if len(text) > self.cfg.fetch_max_chars:
+            text = text[: self.cfg.fetch_max_chars] + "\n\n[内容截断]"
+        text = _extract_query_passages(
+            text,
+            query,
+            top_k=self.cfg.fetch_query_topk,
+            chunk_size=self.cfg.fetch_query_chunk_size,
+            overlap=self.cfg.fetch_query_chunk_overlap,
+        )
+        return Document(url=url, title=title, content=text, fetcher=self.name)
+
+    def _parse_pdf(self, url: str, data: bytes) -> Document:
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data))
+        max_pages = min(8, len(reader.pages))
+        pages = [reader.pages[i].extract_text() or "" for i in range(max_pages)]
+        content = _clean_text("\n\n".join(pages))
+        if len(content) > self.cfg.fetch_max_chars:
+            content = content[: self.cfg.fetch_max_chars] + "\n\n[内容截断]"
+        return Document(url=url, title="PDF Document", content=content, fetcher="simple_pdf")
+
+
+class JinaReaderFetcher:
+    def __init__(self, cfg: RetrievalConfig, engine: str = "direct"):
+        self.cfg = cfg
+        self.engine = engine
+        self.name = f"jina_{engine}"
+        cleaned = (cfg.jina_base_url or "https://r.jina.ai/").strip()
+        cleaned = re.sub(r"/https?:/+$", "/", cleaned, flags=re.IGNORECASE)
+        self.base_url = cleaned.rstrip("/") + "/"
+
+    async def fetch(self, url: str, query: Optional[str] = None) -> Document:
+        target = (url or "").strip()
+        parsed = urlparse(target)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(f"invalid_url_scheme: {target[:60]}")
+        headers = {
+            **_headers(url),
+            "X-Engine": self.engine,
+            "X-Return-Format": "text",
+            "X-Timeout": str(int(self.cfg.fetch_timeout_s)),
+            "X-Token-Budget": str(int(os.getenv("JINA_TOKEN_BUDGET", "50000"))),
+        }
+        if self.cfg.jina_api_key:
+            headers["Authorization"] = f"Bearer {self.cfg.jina_api_key}"
+        async with httpx.AsyncClient(timeout=max(self.cfg.fetch_timeout_s, 20.0), follow_redirects=True) as client:
+            resp = await client.get(f"{self.base_url}{target}", headers=headers)
+            resp.raise_for_status()
+            text = _clean_text(resp.text)
+        if len(text) > self.cfg.fetch_max_chars:
+            text = text[: self.cfg.fetch_max_chars] + "\n\n[内容截断]"
+        text = _extract_query_passages(
+            text,
+            query,
+            top_k=self.cfg.fetch_query_topk,
+            chunk_size=self.cfg.fetch_query_chunk_size,
+            overlap=self.cfg.fetch_query_chunk_overlap,
+        )
+        return Document(url=url, title=f"JinaReader: {url}", content=text, fetcher=self.name)
+
+
+class HybridFetcher:
+    def __init__(self, fetchers: list[object], min_chars: int = 80):
+        self.fetchers = fetchers
+        self.min_chars = min_chars
+
+    async def fetch(self, url: str, query: Optional[str] = None) -> Document:
+        last_exc: Optional[Exception] = None
+        best_fallback: Optional[Document] = None
+        for f in self.fetchers:
+            try:
+                doc = await f.fetch(url, query=query)
+            except Exception as exc:
+                last_exc = exc
+                continue
+            low, reason = _is_low_quality(doc.content, min_chars=self.min_chars)
+            doc.quality = reason
+            if not low:
+                return doc
+            if best_fallback is None or len(doc.content) > len(best_fallback.content):
+                best_fallback = doc
+        if best_fallback is not None:
+            return best_fallback
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("HybridFetcher 未配置可用 fetcher")
+
+
+def build_fetcher(cfg: RetrievalConfig) -> HybridFetcher | SimpleFetcher | JinaReaderFetcher:
+    mode = cfg.fetch_mode
+    if mode == "simple":
+        return SimpleFetcher(cfg)
+    if mode == "jina":
+        return JinaReaderFetcher(cfg, engine=os.getenv("JINA_ENGINE", "direct").strip() or "direct")
+    return HybridFetcher(
+        [
+            SimpleFetcher(cfg),
+            JinaReaderFetcher(cfg, engine="direct"),
+            JinaReaderFetcher(cfg, engine="browser"),
+        ]
+    )

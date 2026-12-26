@@ -1,0 +1,241 @@
+# -*- coding: utf-8 -*-
+"""FastAPI + SSE 三栏 Trace 工作台后端（默认仅绑定 127.0.0.1）。"""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from deepsearch_flow.config import PROJECT_ROOT, load_config
+from deepsearch_flow.evaluator import load_old_baseline_summary
+from deepsearch_flow.events import load_trace_events
+from deepsearch_flow.runner import BatchManager, load_questions
+from deepsearch_flow.workspace import RunWorkspace
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+OLD_BASELINE_RUNS = PROJECT_ROOT.parent / "DeepSearch_Agent" / "runs"
+
+cfg = load_config(require_api_key=False)
+manager = BatchManager(cfg)
+app = FastAPI(title="DeepSearch_Flow Trace Workbench", version="0.1.0")
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class RunRequest(BaseModel):
+    question_id: str = ""
+    question: str = ""
+    repeat: int = Field(default=1, ge=1, le=20)
+
+
+class EvalRequest(BaseModel):
+    limit: int = Field(default=11, ge=1, le=11)
+
+
+class ResumeRequest(BaseModel):
+    parent_run_id: str
+    checkpoint_step: str
+
+
+@app.get("/")
+async def index():
+    return FileResponse(str(STATIC_DIR / "index.html"))
+
+
+@app.get("/api/overview")
+async def api_overview():
+    questions = load_questions(cfg)
+    runs = manager.list_runs()
+    latest_by_qid: dict[str, dict] = {}
+    for r in runs:
+        qid = r.get("question_id") or ""
+        if qid and qid not in latest_by_qid:
+            latest_by_qid[qid] = r
+
+    matrix = []
+    for q in questions:
+        latest = latest_by_qid.get(q["question_id"])
+        matrix.append(
+            {
+                "question_id": q["question_id"],
+                "question": q["question"],
+                "answer": q["answer"],
+                "latest": latest,
+            }
+        )
+    scored = [m["latest"] for m in matrix if m["latest"] and m["latest"].get("exact_match") is not None]
+    passed = sum(1 for r in scored if r.get("exact_match") is True)
+    cit_ok = sum(1 for r in scored if r.get("citation_ok") is True)
+    return {
+        "models": {
+            "lead": cfg.lead_model.model,
+            "flash": cfg.flash_model.model,
+        },
+        "guardrails": {
+            "max_subagent_concurrency": cfg.guardrails.max_subagent_concurrency,
+            "subagent_timeout_s": cfg.guardrails.subagent_timeout_s,
+            "max_total_steps": cfg.guardrails.max_total_steps,
+            "max_total_tool_calls": cfg.guardrails.max_total_tool_calls,
+        },
+        "batch": manager.batch_info,
+        "runs": runs,
+        "matrix": matrix,
+        "stats": {
+            "total_questions": len(questions),
+            "evaluated": len(scored),
+            "passed": passed,
+            "citation_ok": cit_ok,
+        },
+        "baseline": load_old_baseline_summary(OLD_BASELINE_RUNS),
+    }
+
+
+@app.get("/api/runs/{run_id}")
+async def api_run_detail(run_id: str):
+    ws = RunWorkspace(cfg.runs_dir, run_id)
+    meta = ws.load_meta()
+    if meta is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    citations = []
+    if ws.citations_path.exists():
+        citations = json.loads(ws.citations_path.read_text(encoding="utf-8"))
+    subagents = {}
+    if ws.subagents_dir.exists():
+        for p in sorted(ws.subagents_dir.glob("*.json")):
+            try:
+                subagents[p.stem] = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+    return {
+        "meta": meta.model_dump(),
+        "events": load_trace_events(ws.trace_path),
+        "citations": citations,
+        "checkpoints": ws.list_checkpoints(),
+        "uploads": ws.list_uploads(),
+        "subagents": subagents,
+    }
+
+
+@app.get("/api/runs/{run_id}/stream")
+async def api_run_stream(run_id: str):
+    ws = RunWorkspace(cfg.runs_dir, run_id)
+    if ws.load_meta() is None:
+        raise HTTPException(status_code=404, detail="run not found")
+
+    async def _gen():
+        existing = load_trace_events(ws.trace_path)
+        last_seq = 0
+        for ev in existing:
+            last_seq = max(last_seq, int(ev.get("seq") or 0))
+            yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+
+        # 若不是当前活跃运行，回放完毕直接结束流
+        if manager.active_run_id != ws.run_id or manager.active_emitter is None:
+            yield "event: end\ndata: {}\n\n"
+            return
+
+        sub = manager.active_emitter.subscribe()
+        try:
+            while True:
+                try:
+                    ev = await asyncio.wait_for(sub[1].get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    if not manager.is_running():
+                        yield "event: end\ndata: {}\n\n"
+                        break
+                    continue
+                if int(ev.get("seq") or 0) <= last_seq:
+                    continue
+                last_seq = int(ev.get("seq") or 0)
+                yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                if ev.get("type") == "run_end":
+                    yield "event: end\ndata: {}\n\n"
+                    break
+        finally:
+            if manager.active_emitter is not None:
+                manager.active_emitter.unsubscribe(sub)
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.post("/api/run")
+async def api_start_run(req: RunRequest):
+    runtime_cfg = load_config(require_api_key=False)
+    if not (runtime_cfg.lead_model.api_key):
+        raise HTTPException(status_code=400, detail="缺少 DASHSCOPE_API_KEY，请先配置 DeepSearch_Flow/.env")
+    manager.cfg = runtime_cfg
+    questions = {q["question_id"]: q for q in load_questions(runtime_cfg)}
+    if req.question.strip():
+        job_base = {"question_id": "custom", "question": req.question.strip(), "ground_truth": ""}
+    else:
+        qid = (req.question_id or "Q4").upper()
+        row = questions.get(qid)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"未找到题号 {qid}")
+        job_base = {"question_id": row["question_id"], "question": row["question"], "ground_truth": row["answer"]}
+    jobs = [dict(job_base) for _ in range(req.repeat)]
+    try:
+        info = manager.start_jobs(jobs, label=f"{job_base['question_id']} ×{req.repeat}")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return info
+
+
+@app.post("/api/eval")
+async def api_start_eval(req: EvalRequest):
+    runtime_cfg = load_config(require_api_key=False)
+    if not runtime_cfg.lead_model.api_key:
+        raise HTTPException(status_code=400, detail="缺少 DASHSCOPE_API_KEY，请先配置 DeepSearch_Flow/.env")
+    manager.cfg = runtime_cfg
+    rows = load_questions(runtime_cfg)[: req.limit]
+    jobs = [
+        {"question_id": r["question_id"], "question": r["question"], "ground_truth": r["answer"]}
+        for r in rows
+    ]
+    try:
+        info = manager.start_jobs(jobs, label=f"验收 {len(jobs)} 题")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return info
+
+
+@app.post("/api/resume")
+async def api_resume_run(req: ResumeRequest):
+    runtime_cfg = load_config(require_api_key=False)
+    if not runtime_cfg.lead_model.api_key:
+        raise HTTPException(status_code=400, detail="缺少 DASHSCOPE_API_KEY，请先配置 DeepSearch_Flow/.env")
+    manager.cfg = runtime_cfg
+    parent_ws = RunWorkspace(runtime_cfg.runs_dir, req.parent_run_id)
+    meta = parent_ws.load_meta()
+    if meta is None:
+        raise HTTPException(status_code=404, detail="找不到源运行记录")
+    if parent_ws.load_checkpoint(req.checkpoint_step) is None:
+        raise HTTPException(status_code=404, detail="找不到指定断点文件")
+    job = {
+        "question_id": meta.question_id,
+        "question": meta.question,
+        "ground_truth": meta.ground_truth,
+        "parent_run_id": meta.run_id,
+        "resume_checkpoint_step": req.checkpoint_step,
+    }
+    try:
+        info = manager.start_jobs([job], label=f"续跑 {meta.question_id or meta.run_id} ({req.checkpoint_step})")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+    return info
+
+
+@app.post("/api/stop")
+async def api_stop():
+    stopped = manager.stop()
+    return {"stopped": stopped, "batch": manager.batch_info}

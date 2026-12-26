@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeepSearch_Flow · Trace Workbench</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"></div>
+      <div class="brand-title">
+        <strong>DeepSearch_Flow</strong>
+        <span class="brand-sub">Trace Workbench</span>
+      </div>
+      <div class="model-chips">
+        <span class="chip" id="chip-lead">Lead: —</span>
+        <span class="chip chip-muted" id="chip-flash">Flash: —</span>
+      </div>
+    </div>
+
+    <div class="controls">
+      <select id="qid-select" class="input-compact" aria-label="选择题目"></select>
+      <div class="repeat-box" title="连续重跑次数">
+        <span>×</span>
+        <input id="repeat-input" type="number" min="1" max="20" value="1" />
+      </div>
+      <button id="btn-run" class="btn btn-primary">运行 / 重跑</button>
+      <button id="btn-eval" class="btn btn-ghost">跑 11 题验收</button>
+      <button id="btn-stop" class="btn btn-danger" disabled>停止</button>
+      <span class="status-dot" id="batch-status" title="空闲">空闲</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- 左栏：运行历史 & 11 题总览 -->
+    <aside class="pane pane-left">
+      <div class="pane-tabs">
+        <button class="tab-btn active" data-left-tab="runs">运行历史</button>
+        <button class="tab-btn" data-left-tab="matrix">11 题对照</button>
+      </div>
+      <div class="pane-body" id="left-runs-view"></div>
+      <div class="pane-body hidden" id="left-matrix-view"></div>
+    </aside>
+
+    <!-- 中栏：结论概览 + 层级执行树 & 时间轴瀑布图 -->
+    <section class="pane pane-center">
+      <div class="run-header" id="run-header">
+        <div class="empty-hero">
+          <h2>选择一个运行记录，或点击右上角启动新测试</h2>
+          <p>左侧查看历史记录与 11 题验收矩阵，中间展开 Lead → 子代理隔间执行瀑布图，右侧核查重排打分、搜索报错与引用凭证。</p>
+        </div>
+      </div>
+      <div class="trace-toolbar hidden" id="trace-toolbar">
+        <div class="trace-filter">
+          <button class="pill-filter active" data-filter="all">全部事件</button>
+          <button class="pill-filter" data-filter="subagent">子代理</button>
+          <button class="pill-filter" data-filter="retrieval">搜索/重排</button>
+          <button class="pill-filter" data-filter="guardrail">护栏/报错</button>
+        </div>
+        <span class="trace-meta" id="trace-count">0 个事件</span>
+      </div>
+      <div class="pane-body trace-list" id="trace-list"></div>
+    </section>
+
+    <!-- 右栏：单步详情 / 重排与报错 / 引用凭证 / 子代理隔间 -->
+    <aside class="pane pane-right">
+      <div class="pane-tabs">
+        <button class="tab-btn active" data-right-tab="detail">详情</button>
+        <button class="tab-btn" data-right-tab="rerank">重排与报错</button>
+        <button class="tab-btn" data-right-tab="citations">引用</button>
+        <button class="tab-btn" data-right-tab="resume">断点/隔间</button>
+      </div>
+      <div class="pane-body inspector-body" id="inspector-detail"></div>
+      <div class="pane-body inspector-body hidden" id="inspector-rerank"></div>
+      <div class="pane-body inspector-body hidden" id="inspector-citations"></div>
+      <div class="pane-body inspector-body hidden" id="inspector-resume"></div>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
