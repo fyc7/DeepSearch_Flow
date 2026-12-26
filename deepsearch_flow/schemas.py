@@ -80,6 +80,11 @@ class HypothesisItem(BaseModel):
     parent_id: str = ""
     mapped_constraint: str = ""
     suggested_query: str = ""
+    confidence: int = 3       # 1~5 把握度
+    scope_reduction: int = 3  # 1~5 消元力（验证后能排除多少候选范围）
+    verifiability: int = 3    # 1~5 可验证性（是否有明确可搜锚点/易枚举）
+    score_reason: str = ""
+    demote_count: int = 0     # 被老师标疑降级的累计次数（>=2 自动搁置 stale 防反复拉扯）
     status: Literal["pending", "verified", "discarded", "stale", "deferred"] = "pending"
     attempts: int = 0
     max_attempts: int = 3

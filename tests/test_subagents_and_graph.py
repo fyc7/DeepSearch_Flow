@@ -7,7 +7,12 @@ from langchain_core.messages import AIMessage
 
 from deepsearch_flow.config import FlowConfig, GuardrailConfig, ModelSpec, RetrievalConfig
 from deepsearch_flow.events import TraceEmitter, load_trace_events
-from deepsearch_flow.graph import apply_ledger_ops, validate_evidence_chain
+from deepsearch_flow.graph import (
+    _build_referenced_citations_text,
+    apply_ledger_ops,
+    rubric_score,
+    validate_evidence_chain,
+)
 from deepsearch_flow.middlewares import BudgetGuard
 from deepsearch_flow.runner import execute_run
 from deepsearch_flow.schemas import Document, HypothesisItem, ResearchBrief, SearchResult
@@ -530,3 +535,135 @@ async def test_mentor_watch_drift_streak_align_gate_and_ledger_revisions(tmp_pat
     evs = load_trace_events(RunWorkspace(cfg.runs_dir, "mentor_test").trace_path)
     align_evs = [e for e in evs if e.get("type") == "mentor_review" and e["data"].get("phase") == "final_align"]
     assert [e["data"]["aligned"] for e in align_evs] == [False, True]
+
+
+async def test_v073_shared_rubric_demote_stale_and_strict_align(tmp_path: Path):
+    """验证 v0.7.3：① 几何平均标尺；② demote 两次自动 stale；③ 超 32 条引用仍回取 C1；④ aligned=true 但 issues 非空强制驳回；⑤ recommended_next 同标尺排序注入。"""
+    # (a) 标尺几何平均与边界钳位
+    assert rubric_score({"confidence": 5, "scope_reduction": 5, "verifiability": 5}) == 5.0
+    assert rubric_score({"confidence": 1, "scope_reduction": 1, "verifiability": 1}) == 1.0
+    assert rubric_score({"confidence": 9, "scope_reduction": 0, "verifiability": "bad"}) == round((5 * 1 * 3) ** (1.0 / 3.0), 2)
+    assert rubric_score(HypothesisItem(id="H1", claim="x", confidence=4, scope_reduction=4, verifiability=2)) == round((4 * 4 * 2) ** (1.0 / 3.0), 2)
+
+    # (b) demote 两次自动搁置 stale，不再反复退回 pending
+    reg = CitationRegistry()
+    for i in range(1, 41):
+        reg.add(url=f"https://example.com/{i}", title=f"Doc {i}", quote=f"quote_{i}_marker", source_agent="verifier:1", verified=True)
+    hyps = [{"id": "H1", "claim": "易拉扯候选", "status": "verified", "citation_ids": ["C1"], "attempts": 1, "max_attempts": 3}]
+    hyps, _, ops1 = apply_ledger_ops(
+        ops=[{"op": "demote", "target_id": "H1", "reason": "第一次疑点"}],
+        hypotheses=hyps, rejected_clues=[], citations=reg, round_no=1,
+    )
+    assert ops1[0]["demote_count"] == 1 and ops1[0]["auto_stale"] is False
+    assert hyps[0]["status"] == "pending" and hyps[0]["retry_priority"] is True and hyps[0]["demote_count"] == 1
+
+    # 模拟被重新核验或 replace 回 verified 后，再次触发 demote → 自动搁置 stale
+    hyps[0]["status"] = "verified"
+    hyps, _, ops2 = apply_ledger_ops(
+        ops=[{"op": "demote", "target_id": "H1", "reason": "第二次疑点"}],
+        hypotheses=hyps, rejected_clues=[], citations=reg, round_no=2,
+    )
+    assert ops2[0]["demote_count"] == 2 and ops2[0]["auto_stale"] is True
+    assert hyps[0]["status"] == "stale" and hyps[0]["retry_priority"] is False and hyps[0]["demote_count"] == 2
+
+    # (c) 超过 32 条引用时，被核对表/猜测/extra_cids 引用的早期 C1 必须完整回取
+    cit_text = _build_referenced_citations_text(
+        reg,
+        norm_checks=[{"constraint": "A", "citation_id": "C1"}],
+        hypotheses=[{"id": "H2", "status": "verified", "citation_ids": ["C3"]}],
+        extra_cids=["C2"],
+    )
+    assert "[C1]" in cit_text and "quote_1_marker" in cit_text
+    assert "[C2]" in cit_text and "[C3]" in cit_text
+    assert "[C40]" in cit_text  # 最近 10 条对照背景仍保留
+
+    # (d) 端到端验证：final_align 输出 aligned=true 但 issues 非空 → 强制驳回；recommended_next 按标尺降序注入
+    seen_mentor_align_prompts: list[str] = []
+    seen_lead_prompts: list[str] = []
+
+    class _LeadForV073:
+        def __init__(self):
+            self.n = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.n += 1
+            seen_lead_prompts.append(str(messages[0].content))
+            if self.n == 1:
+                return AIMessage(
+                    content=(
+                        '{"core_question":"测试问题","answer_format":"名称","hard_constraints":["条件A"],'
+                        '"hypotheses":[{"id":"H1","claim":"低分猜想","mapped_constraint":"条件A","confidence":2,"scope_reduction":2,"verifiability":2},'
+                        '{"id":"H2","claim":"高分猜想","mapped_constraint":"条件A","confidence":5,"scope_reduction":4,"verifiability":5}],'
+                        '"plan_steps":["p"],"done_criteria":["d"]}'
+                    )
+                )
+            if self.n in (2, 3):
+                return AIMessage(content="", tool_calls=[{"id": f"vh_{self.n}", "name": "verify_hypothesis", "args": {"hypothesis_id": "H2"}}])
+            return AIMessage(
+                content="",
+                tool_calls=[{
+                    "id": f"sub_{self.n}",
+                    "name": "submit_answer",
+                    "args": {
+                        "final_answer": "目标答案" if self.n >= 5 else "错误答案",
+                        "rationale": "ok",
+                        "citation_ids": ["C1"],
+                        "constraint_checklist": [{"constraint": "条件A", "status": "verified", "evidence": "ok", "citation_id": "C1"}],
+                    },
+                }],
+            )
+
+    class _MentorForV073:
+        def __init__(self):
+            self.align_n = 0
+
+        async def ainvoke(self, messages):
+            text = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            if "独立终审老师" in text:
+                seen_mentor_align_prompts.append(text)
+                self.align_n += 1
+                if self.align_n == 1:
+                    # 故意输出“嘴上说有问题、手下给通过”
+                    return AIMessage(
+                        content='{"target_entity":"最终目标刊物","aligned":true,"reason":"大体可以","issues":["实际答成另一份刊物"],"guidance":"改核对目标刊物"}'
+                    )
+                return AIMessage(content='{"target_entity":"最终目标刊物","aligned":true,"reason":"完全一致","issues":[],"guidance":""}')
+            return AIMessage(
+                content=(
+                    '{"on_track":"drifting","reason":"路线偏离","guidance":"切换高消元端",'
+                    '"recommended_next":['
+                    '{"claim":"低分建议","anchor_constraint":"条件A","suggested_query":"low q","confidence":2,"scope_reduction":2,"verifiability":2,"score_reason":"弱"},'
+                    '{"claim":"高分建议","anchor_constraint":"条件A","suggested_query":"high q","confidence":5,"scope_reduction":4,"verifiability":5,"score_reason":"强"}'
+                    '],"ledger_ops":[]}'
+                )
+            )
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        guardrails=GuardrailConfig(max_total_steps=10, max_total_tool_calls=20),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    searcher = MultiSourceSearcher([_FakeSearcher([SearchResult(title="T", url="https://example.com/a", snippet="s", source="fake")])])
+    summary = await execute_run(
+        cfg=cfg, question="测试问题", question_id="QT73", ground_truth="目标答案", run_id="v073_test",
+        lead_llm=_LeadForV073(), flash_llm=_FakeFlash(), mentor_llm=_MentorForV073(),
+        searcher=searcher, fetcher=_FakeFetcher(),
+    )
+    assert summary.status == "completed" and summary.final_answer == "目标答案"
+    # R2 之后 Lead 提示词里高分猜想应排在低分猜想之前
+    assert seen_lead_prompts[1].find("H2") < seen_lead_prompts[1].find("H1")
+    # 连续 2 轮偏离后，注入的 recommended_next 必须按分数降序（高分建议在前）
+    assert "高分建议" in seen_lead_prompts[3]
+    assert seen_lead_prompts[3].find("高分建议") < seen_lead_prompts[3].find("低分建议")
+    # 终审第一轮虽输出 aligned=true，但 issues 非空 → 强制驳回
+    evs = load_trace_events(RunWorkspace(cfg.runs_dir, "v073_test").trace_path)
+    align_evs = [e for e in evs if e.get("type") == "mentor_review" and e["data"].get("phase") == "final_align"]
+    assert [e["data"]["aligned"] for e in align_evs] == [False, True]
+    assert align_evs[0]["data"]["target_entity"] == "最终目标刊物"
+    assert seen_mentor_align_prompts and "[C1]" in seen_mentor_align_prompts[0]

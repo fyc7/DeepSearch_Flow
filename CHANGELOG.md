@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.7.3 (2026-12-27) — 统一选猜与老师指导标尺（Shared Rubric）+ 修复终审 3 漏洞
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **同尺不同视角**（`schemas.py`、`graph.py`、`app.js`）：`Lead` 提出猜想与 `Mentor` 给出方向指导共用同一把显式 3 维标尺（`confidence` 把握度 / `scope_reduction` 消元力 / `verifiability` 可验证性，几何平均得分排序），`HypothesisItem` 新增对应评分字段与 `score_reason`；`Mentor` 输出结构化 `recommended_next`；同一条猜测被 `demote` 累计达 `2` 次自动转 `stale` 防反复拉扯。
+- **终审 3 漏洞修复**（`graph.py`）：① `aligned = bool(obj["aligned"]) and not m_issues`（有未解决 `issues` 强制驳回）；② 终审按 `constraint_checklist` / `citation_ids` 精确回取全部引用原文（取消 `[-32:]` 盲审截断）；③ 新增 `target_entity` 指代复述字段，先确认原题代词回指哪一个实体再判对齐。
+
+---
+
 ## v0.7.2 (2026-12-26) — 顶部账本升级为三栏同步卡片（确认 / 不符合 / 待验搁置）
 
 - **三栏同步总览**（`web/static/app.js`、`web/static/styles.css`）：将原有双栏扩展为 **`✓ 可以确认` | `✗ 不符合` | `◷ 待验 / 暂放 / 搁置`** 三栏卡片，完整同步展示 `pending`、`deferred`、`stale` 猜测与未核实硬约束；三栏均支持独立 `↓ 跟随末行` 开关、滚动位置记忆与底部拖拽条同步调高。

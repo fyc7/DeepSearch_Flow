@@ -312,7 +312,15 @@ function renderRunHeader() {
         const icon = h.status === "verified" ? "✓" : h.status === "discarded" ? "✗" : h.status === "stale" ? "⏸" : h.status === "deferred" ? "◷" : (h.retry_priority ? "↻" : "·");
         const att = h.attempts ? ` ${h.attempts}/${h.max_attempts || 3}` : "";
         const cid = (h.citation_ids || []).length && h.status === "verified" ? ` [${esc(h.citation_ids[0])}]` : "";
-        const tip = [h.evidence || h.claim, (h.rewrite_queries || []).length ? `改写建议: ${h.rewrite_queries.join(" / ")}` : ""].filter(Boolean).join(" | ");
+        const scoreVal = Math.pow(
+          Math.max(1, Number(h.confidence || 3)) * Math.max(1, Number(h.scope_reduction || 3)) * Math.max(1, Number(h.verifiability || 3)),
+          1 / 3
+        ).toFixed(1);
+        const tip = [
+          `标尺 ★${scoreVal}（把握${h.confidence || 3}/消元${h.scope_reduction || 3}/可验${h.verifiability || 3}）${h.score_reason ? `：${h.score_reason}` : ""}`,
+          h.evidence || h.claim,
+          (h.rewrite_queries || []).length ? `改写建议: ${h.rewrite_queries.join(" / ")}` : "",
+        ].filter(Boolean).join(" | ");
         return `<span class="chk-pill ${cls}" title="${esc(tip)}">${esc(h.id)} ${icon}${att} ${esc(clip(h.claim || "", 22))}${cid}</span>`;
       }).join("")}</div>`
     : "";
@@ -687,9 +695,11 @@ function buildTimelineNodes(events) {
         fullSubline = `确凿反证 ${(d.citation_ids || []).join(",")}：${d.reason || ""}`;
         subline = `确凿反证 ${(d.citation_ids || []).join(",")}：${clip(d.reason || "", 90)}`;
       } else if (t === "mentor_review") {
+        const te = d.target_entity ? `指代目标：${d.target_entity} ｜ ` : "";
         const gTxt = d.guidance ? `引导：${d.guidance}` : (d.reason || "当前处于正常探索/观察区间");
         const opsTxt = (d.applied_ops || []).length ? ` ｜ 账本修订 ${d.applied_ops.length} 笔` : "";
-        fullSubline = `${gTxt}${opsTxt}`;
+        const issTxt = (d.issues || []).length ? ` ｜ 问题：${d.issues.join("；")}` : "";
+        fullSubline = `${te}${gTxt}${opsTxt}${issTxt}`;
         subline = clip(fullSubline, 110);
       } else if (t === "ledger_revised") {
         fullSubline = `${d.reason || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""}`;
