@@ -39,6 +39,7 @@ function statusBadge(status) {
     running: ["b-run", "运行中"],
     queued: ["b-muted", "队列中"],
     stopped: ["b-warn", "已停止"],
+    interrupted: ["b-warn", "已中断"],
     budget_exhausted: ["b-warn", "预算熔断"],
     failed: ["b-err", "异常"],
     ok: ["b-ok", "OK"],
@@ -258,6 +259,9 @@ function renderRunHeader() {
   const activeHyps = (m.hypotheses || []).length
     ? m.hypotheses
     : (liveSnap?.hypotheses || []);
+  const activeRejected = (m.rejected_clues || []).length
+    ? m.rejected_clues
+    : (liveSnap?.rejected_clues || []);
   const liveTokens = m.tokens?.total_tokens || liveSnap?.tokens?.total_tokens || 0;
   const liveLeadSteps = m.lead_steps || liveSnap?.lead_steps || 0;
   const liveSubRuns = m.subagent_runs || liveSnap?.subagent_runs || 0;
@@ -296,6 +300,63 @@ function renderRunHeader() {
       }).join("")}</div>`
     : "";
 
+  const confirmedItems = [
+    ...activeChecklist.filter((c) => c.status === "verified").map((c) => ({
+      tag: "约束",
+      text: c.constraint || c.evidence || "",
+      note: c.evidence && c.evidence !== c.constraint ? c.evidence : "",
+      cids: c.citation_id ? [c.citation_id] : [],
+    })),
+    ...activeHyps.filter((h) => h.status === "verified").map((h) => ({
+      tag: h.id,
+      text: h.claim || "",
+      note: h.evidence || "",
+      cids: h.citation_ids || [],
+    })),
+  ];
+
+  const rejectedItems = [
+    ...activeRejected.map((r) => ({
+      tag: r.source || "排除",
+      text: r.pattern || r.claim || "",
+      note: r.reason || "",
+      cids: r.citation_ids || [],
+    })),
+    ...activeHyps
+      .filter((h) => h.status === "discarded" && !activeRejected.some((r) => r.source === h.id))
+      .map((h) => ({
+        tag: h.id,
+        text: h.claim || "",
+        note: h.evidence || "",
+        cids: h.citation_ids || [],
+      })),
+  ];
+
+  const reviewHtml = (confirmedItems.length || rejectedItems.length)
+    ? `<div class="review-grid">
+        <div class="review-box ok">
+          <div class="review-head">✓ 已查过 · 可以确认（${confirmedItems.length}）</div>
+          ${confirmedItems.length
+            ? confirmedItems.map((it) => `
+                <div class="review-item" title="${esc(it.note || it.text)}">
+                  <span class="badge b-ok">${esc(it.tag)}</span>
+                  <span class="review-text">${esc(it.text)}${it.cids.length ? ` <code>[${esc(it.cids.join(","))}]</code>` : ""}</span>
+                </div>`).join("")
+            : `<div class="review-empty">暂无已确认项</div>`}
+        </div>
+        <div class="review-box no">
+          <div class="review-head">✗ 已查过 · 不符合（${rejectedItems.length}）</div>
+          ${rejectedItems.length
+            ? rejectedItems.map((it) => `
+                <div class="review-item" title="${esc(it.note || it.text)}">
+                  <span class="badge b-err">${esc(it.tag)}</span>
+                  <span class="review-text">${esc(it.text)}${it.cids.length ? ` <code>[${esc(it.cids.join(","))}]</code>` : ""}</span>
+                </div>`).join("")
+            : `<div class="review-empty">暂无确凿不符合项</div>`}
+        </div>
+      </div>`
+    : "";
+
   hdr.innerHTML = `
     <div class="rh-top">
       <p class="rh-q"><strong>${esc(m.question_id || "custom")}</strong> · ${esc(m.question)}</p>
@@ -307,6 +368,7 @@ function renderRunHeader() {
     </div>
     ${checklistHtml}
     ${hypHtml}
+    ${reviewHtml}
     <div class="rh-stats">
       <span>耗时 ${fmtMs(liveElapsed)}</span>
       <span>Tokens ${fmtTok(liveTokens)}</span>
@@ -381,8 +443,8 @@ function buildTimelineNodes(events) {
           id: ag,
           seq: ev.seq,
           agent: ag,
-          title: `猜测核验 ${ag.slice(4)} (verifier 运行中…)`,
-          subline: "独立 verifier 子代理执行中…",
+          title: `猜测核验 ${ag.slice(4)} (轻量快查中…)`,
+          subline: "单次检索 + 快模型裁决执行中…",
           status: "running",
           verdict: null,
           offset_ms: ev.offset_ms || 0,

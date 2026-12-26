@@ -146,26 +146,84 @@ class BochaSearcher:
 
 
 class DuckDuckGoSearcher:
-    def __init__(self, max_results: int = 5):
+    """免费多后端搜索器（ddgs）：优先 yahoo，短退避重试 1 次后按序切 duckduckgo / brave，并保留每源明细状态。"""
+
+    def __init__(
+        self,
+        max_results: int = 5,
+        timeout_s: float = 8.0,
+        backends: tuple[str, ...] | None = None,
+        retry_backoff_s: float = 0.6,
+    ):
         self.name = "duckduckgo"
         self.max_results = max_results
+        self.timeout_s = max(4.0, min(float(timeout_s or 8.0), 8.0))
+        if backends is not None:
+            self.backends = tuple(b.strip().lower() for b in backends if b.strip())
+        else:
+            env_b = os.getenv("DDGS_BACKENDS", "yahoo,duckduckgo,brave").strip()
+            self.backends = tuple(b.strip().lower() for b in env_b.split(",") if b.strip()) or ("yahoo", "duckduckgo", "brave")
+        self.retry_backoff_s = max(0.0, float(retry_backoff_s))
+
+    @staticmethod
+    def _is_no_results_exc(exc: Exception) -> bool:
+        return "no results found" in str(exc).lower()
+
+    @staticmethod
+    def _is_transient_exc(exc: Exception) -> bool:
+        msg = f"{type(exc).__name__}: {exc}".lower()
+        return any(k in msg for k in ("timeout", "connecterror", "connect", "temporar", "429", "502", "503", "504", "reset"))
+
+    def _run_backend(self, ddgs_cls: type, query: str, backend: str) -> List[SearchResult]:
+        out: list[SearchResult] = []
+        with ddgs_cls(timeout=int(round(self.timeout_s))) as ddgs:
+            rows = ddgs.text(query, max_results=self.max_results, backend=backend)
+            for r in rows or []:
+                url = (r.get("href") or "").strip()
+                title = (r.get("title") or "").strip()
+                if url and title:
+                    out.append(SearchResult(title=title, url=url, snippet=r.get("body"), source=f"ddgs:{backend}"))
+        return out
 
     def _search_sync(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         try:
             from ddgs import DDGS
         except Exception as e:
             return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-        out: list[SearchResult] = []
-        try:
-            with DDGS() as ddgs:
-                for r in ddgs.text(query, max_results=self.max_results):
-                    url = (r.get("href") or "").strip()
-                    title = (r.get("title") or "").strip()
-                    if url and title:
-                        out.append(SearchResult(title=title, url=url, snippet=r.get("body"), source=self.name))
-        except Exception as e:
-            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
-        return out, None
+
+        notes: list[str] = []
+        had_real_error = False
+        retried_once = False
+
+        for backend in self.backends:
+            attempt_labels = [backend]
+            idx = 0
+            while idx < len(attempt_labels):
+                label = attempt_labels[idx]
+                idx += 1
+                try:
+                    out = self._run_backend(DDGS, query, backend)
+                    if out:
+                        return out, None
+                    notes.append(f"{label}=无结果")
+                except Exception as e:
+                    if self._is_no_results_exc(e):
+                        notes.append(f"{label}=无结果")
+                        continue
+                    had_real_error = True
+                    brief = f"{type(e).__name__}: {str(e)[:90]}" if str(e) else type(e).__name__
+                    notes.append(f"{label}={brief}")
+                    # 仅对首个瞬时网络/超时错误（优先首源）做 1 次短退避重试，避免拖长整体耗时
+                    if not retried_once and backend == self.backends[0] and self._is_transient_exc(e):
+                        retried_once = True
+                        if self.retry_backoff_s > 0:
+                            time.sleep(self.retry_backoff_s)
+                        attempt_labels.append(f"{backend}#retry")
+
+        summary = "; ".join(notes) if notes else "no_backends_configured"
+        if had_real_error:
+            return [], f"免费搜索源异常/回退耗尽 → {summary}"
+        return [], None
 
     async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
         return await asyncio.to_thread(self._search_sync, query)
@@ -373,11 +431,11 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
         elif spec == "bocha" and bocha_key:
             searchers.append(BochaSearcher(api_key=bocha_key, max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
         elif spec in ("duckduckgo", "ddg"):
-            searchers.append(DuckDuckGoSearcher(max_results=cfg.per_source_results))
+            searchers.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
         elif spec in ("wikipedia", "wiki"):
             searchers.append(WikipediaSearcher(max_results=min(cfg.per_source_results, 10), timeout_s=min(cfg.search_timeout_s, 15.0)))
 
     if not searchers:
-        searchers.append(DuckDuckGoSearcher(max_results=cfg.per_source_results))
+        searchers.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
     max_results = max(cfg.max_results, cfg.per_source_results * len(searchers))
     return MultiSourceSearcher(searchers=searchers, max_results=max_results)

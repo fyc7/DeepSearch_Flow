@@ -10,7 +10,7 @@ from deepsearch_flow.schemas import SearchResult
 from deepsearch_flow.skills import SkillRegistry
 from deepsearch_flow.tools.citations import CitationRegistry
 from deepsearch_flow.tools.rerank import rerank_search_results
-from deepsearch_flow.tools.search_tool import MultiSourceSearcher
+from deepsearch_flow.tools.search_tool import DuckDuckGoSearcher, MultiSourceSearcher
 from deepsearch_flow.workspace import RunWorkspace
 
 
@@ -91,3 +91,80 @@ def test_citations_and_quasi_exact_match():
     assert quasi_exact_match("3", "3.") is True
     assert quasi_exact_match("2,500", "2500") is True
     assert quasi_exact_match("街霸：对决", "星桥纪") is False
+
+
+async def test_free_search_backoff_retry_and_backend_fallback(monkeypatch):
+    import sys
+    import types
+
+    # 1) 首源 yahoo 瞬时超时 -> 短退避重试 1 次成功并标记 source=ddgs:yahoo
+    calls = []
+
+    class _FakeDDGSRetry:
+        def __init__(self, timeout=8):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, query, max_results=5, backend="yahoo"):
+            calls.append(backend)
+            if len(calls) == 1:
+                raise RuntimeError("TimeoutException: timed out")
+            return [{"title": "Riot", "href": "https://example.com/r", "body": "2015"}]
+
+    monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=_FakeDDGSRetry))
+    s = DuckDuckGoSearcher(max_results=3, timeout_s=6.0, backends=("yahoo", "duckduckgo"), retry_backoff_s=0.0)
+    rows, err = await s.search_with_error("Riot Tencent")
+    assert err is None and len(rows) == 1 and rows[0].source == "ddgs:yahoo"
+    assert calls == ["yahoo", "yahoo"]
+
+    # 2) yahoo 持续报错、duckduckgo 回退成功
+    calls2 = []
+
+    class _FakeDDGSFallback:
+        def __init__(self, timeout=8):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, query, max_results=5, backend="yahoo"):
+            calls2.append(backend)
+            if backend == "yahoo":
+                raise RuntimeError("ConnectError: refused")
+            return [{"title": "Bucky", "href": "https://example.com/b", "body": "shotgun"}]
+
+    monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=_FakeDDGSFallback))
+    s2 = DuckDuckGoSearcher(max_results=3, timeout_s=6.0, backends=("yahoo", "duckduckgo"), retry_backoff_s=0.0)
+    rows2, err2 = await s2.search_with_error("Valorant Bucky")
+    assert err2 is None and rows2[0].source == "ddgs:duckduckgo"
+    assert calls2 == ["yahoo", "yahoo", "duckduckgo"]
+
+    # 3) 全部免费源失败 -> 返回显式逐源明细
+    class _FakeDDGSAllFail:
+        def __init__(self, timeout=8):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def text(self, query, max_results=5, backend="yahoo"):
+            if backend == "brave":
+                raise RuntimeError("No results found.")
+            raise RuntimeError("TimeoutException: timed out")
+
+    monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=_FakeDDGSAllFail))
+    s3 = DuckDuckGoSearcher(max_results=3, timeout_s=6.0, backends=("yahoo", "duckduckgo", "brave"), retry_backoff_s=0.0)
+    rows3, err3 = await s3.search_with_error("bad query")
+    assert rows3 == [] and err3 is not None
+    assert "yahoo=" in err3 and "yahoo#retry=" in err3 and "duckduckgo=" in err3 and "brave=无结果" in err3

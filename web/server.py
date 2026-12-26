@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 from pathlib import Path
 from typing import Optional
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field
 from deepsearch_flow.config import PROJECT_ROOT, load_config
 from deepsearch_flow.evaluator import load_old_baseline_summary
 from deepsearch_flow.events import load_trace_events
+from deepsearch_flow.events import TraceEmitter, utc_now_iso
 from deepsearch_flow.runner import BatchManager, load_questions
 from deepsearch_flow.workspace import RunWorkspace
 
@@ -23,7 +25,39 @@ OLD_BASELINE_RUNS = PROJECT_ROOT.parent / "DeepSearch_Agent" / "runs"
 
 cfg = load_config(require_api_key=False)
 manager = BatchManager(cfg)
-app = FastAPI(title="DeepSearch_Flow Trace Workbench", version="0.1.0")
+
+
+def mark_stale_running_runs(runs_dir: Path, active_run_id: str = "") -> int:
+    """服务启动时将遗留为 running 但进程已不存在的旧记录标记为 interrupted（保留全部事件与断点）。"""
+    if not runs_dir.exists():
+        return 0
+    changed = 0
+    for p in sorted(runs_dir.iterdir()):
+        if not p.is_dir() or p.name == active_run_id:
+            continue
+        ws = RunWorkspace(runs_dir, p.name)
+        meta = ws.load_meta()
+        if meta is None or meta.status != "running":
+            continue
+        updated = meta.model_copy(
+            update={
+                "status": "interrupted",
+                "error": meta.error or "服务重启或进程退出，运行已中断",
+                "finished_at": meta.finished_at or utc_now_iso(),
+            }
+        )
+        ws.save_meta(updated)
+        changed += 1
+    return changed
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    mark_stale_running_runs(cfg.runs_dir, active_run_id=manager.active_run_id or "")
+    yield
+
+
+app = FastAPI(title="DeepSearch_Flow Trace Workbench", version="0.1.0", lifespan=_lifespan)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 

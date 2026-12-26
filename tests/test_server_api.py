@@ -69,3 +69,20 @@ def test_web_ui_and_api_smoke(tmp_path: Path, monkeypatch):
     # 验证手动预算覆盖字段校验（非法负数/0 返回 422）
     assert client.post("/api/run", json={"question_id": "Q4", "max_total_steps": 0}).status_code == 422
     assert client.post("/api/run", json={"question_id": "Q4", "max_total_tool_calls": 9999}).status_code == 422
+
+
+def test_mark_stale_running_runs(tmp_path: Path):
+    runs_dir = tmp_path / "runs"
+    ws_stale = RunWorkspace(runs_dir, "stale_r1")
+    ws_stale.save_meta(RunSummary(run_id="stale_r1", question="q1", status="running"))
+    ws_active = RunWorkspace(runs_dir, "active_r2")
+    ws_active.save_meta(RunSummary(run_id="active_r2", question="q2", status="running"))
+    ws_done = RunWorkspace(runs_dir, "done_r3")
+    ws_done.save_meta(RunSummary(run_id="done_r3", question="q3", status="completed"))
+
+    changed = srv.mark_stale_running_runs(runs_dir, active_run_id="active_r2")
+    assert changed == 1
+    assert ws_stale.load_meta().status == "interrupted"
+    assert "中断" in ws_stale.load_meta().error
+    assert ws_active.load_meta().status == "running"
+    assert ws_done.load_meta().status == "completed"

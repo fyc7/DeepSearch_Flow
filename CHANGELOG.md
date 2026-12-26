@@ -14,6 +14,15 @@ git revert <commit_sha>
 
 ---
 
+## v0.6.3 (2026-12-26) — 免费多后端搜索重试 + UI 已确认/不符合总览 + 遗留运行态清理
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **免费搜索稳健性**（`tools/search_tool.py`）：`DuckDuckGoSearcher` 改为显式多后端按序回退（默认 `yahoo → duckduckgo → brave`，可用 `DDGS_BACKENDS` 覆盖）、单源超时封顶 8s、首源瞬时网络/超时错误短退避重试 1 次、结果标明真实后端 `ddgs:<backend>`，全失败时输出逐源明细报错。
+- **UI 文案与汇总增强**（`web/static/app.js`、`web/static/styles.css`）：修复运行中 `hyp:` 卡片遗留的 `verifier 运行中…` 文案为“轻量快查中…”；头部新增**已查过 · 可以确认**与**已查过 · 不符合**双栏总览（实时同步 `progress_snapshot`）；新增 `interrupted` 状态徽标。
+- **遗留 `running` 自动清理**（`web/server.py`、`schemas.py`）：服务启动 `lifespan` 时把进程已退出的历史 `running` 记录标记为 `interrupted`（保留全部事件与断点）。
+
+---
+
 ## v0.6.2 (2026-12-26) — 渐进式原子猜想 + 切回轻量快查
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。

@@ -142,7 +142,7 @@ class RunSummary(BaseModel):
     question: str
     question_id: str = ""
     ground_truth: str = ""
-    status: Literal["queued", "running", "completed", "failed", "stopped", "budget_exhausted"] = "queued"
+    status: Literal["queued", "running", "completed", "failed", "stopped", "budget_exhausted", "interrupted"] = "queued"
     final_answer: str = ""
     rationale: str = ""
     citation_ids: list[str] = Field(default_factory=list)
