@@ -264,3 +264,81 @@ async def test_end_to_end_transactional_brief_gate_timeout_and_resume(tmp_path: 
     assert resumed.chain_complete is True
     assert resumed.parent_run_id == "base_run"
     assert (tmp_path / "runs" / "base_run" / "meta.json").exists()
+
+
+async def test_subagent_quota_and_stagnation_switch_hint(tmp_path: Path):
+    """验证：① 单子代理撞自身搜索配额后强制收口总结（不吃光总预算）；② 连续无进展触发换思路提示而非强行改简报。"""
+    from deepsearch_flow.events import load_trace_events
+
+    class _GreedyFlash:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            text = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            if "停止调用任何工具" in text or "已达到本隔间检索上限" in text:
+                return AIMessage(content='{"summary":"配额收口总结","candidates":[],"aliases":{},"citation_ids":[]}')
+            if "搜索结果重排过滤器" in text:
+                return AIMessage(content='[{"index":1,"score":5,"reason":"ok"}]')
+            if "严谨的事实提取专家" in text:
+                return AIMessage(content='{"relevant":false,"bullets":[],"aliases":[],"quotes":[]}')
+            return AIMessage(
+                content="",
+                tool_calls=[{"id": f"ws_{len(messages)}", "name": "web_search", "args": {"query": "q_loop", "objective": "loop"}}],
+            )
+
+    class _StagnantLead:
+        def __init__(self):
+            self.n = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.n += 1
+            if self.n == 1:
+                return AIMessage(content='{"core_question":"q","answer_format":"短","hard_constraints":["H1"],"plan_steps":["S1"]}')
+            if self.n in (2, 3, 4):
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"id": f"t_{self.n}", "name": "task", "args": {"agent_type": "explorer", "instruction": f"round {self.n}"}}],
+                )
+            return AIMessage(content="stop")
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake-lead", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake-flash", api_key="k", base_url="http://x"),
+        guardrails=GuardrailConfig(
+            max_subagent_concurrency=3,
+            max_searches_per_explorer=2,
+            stagnation_rounds_trigger=2,
+            max_total_tool_calls=50,
+            max_total_steps=10,
+        ),
+        retrieval=RetrievalConfig(rerank_topk=1),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    searcher = MultiSourceSearcher(
+        [_FakeSearcher([SearchResult(title="T", url="https://example.com/t", snippet="s", source="fake")])]
+    )
+    summary = await execute_run(
+        cfg=cfg,
+        question="test stagnation",
+        question_id="Q_STAG",
+        run_id="stag_run",
+        lead_llm=_StagnantLead(),
+        flash_llm=_GreedyFlash(),
+        searcher=searcher,
+        fetcher=_FakeFetcher(),
+    )
+    assert summary.brief_version == 1  # 未强行篡改简报
+    ws = RunWorkspace(cfg.runs_dir, "stag_run")
+    events = load_trace_events(ws.trace_path)
+    reasons = [(e.get("data") or {}).get("reason") for e in events if e.get("type") == "middleware_block"]
+    assert "subagent_search_quota_exceeded" in reasons
+    assert "stagnation_switch_approach" in reasons
+    # 每个 explorer 最多真正发起 2 次 search（3 轮共 6 次）+ 3 次 task = 9 次，远小于总预算 50
+    assert summary.total_tool_calls == 9
+

@@ -33,10 +33,11 @@ EXPLORER_SYSTEM = """你是 DeepSearch_Flow 的 **explorer（宽搜与线索挖�
 
 职责：
 1. 围绕给定任务构造精准、多样化的查询（必要时并用中英文、官方名、港台/早期译名）。
-2. 检查搜索回执里的 `source_errors` 和 `empty_reason`：若是源报错，换词重试，绝不误判为“不存在”。
-3. 若网页实证了某实体的其他正式名/别名，必须完整记入最终 JSON 的 `aliases` 中。
-4. 发现多个合理候选时全部列出，交给下游 `verifier` 独立反向核验。
-5. 遇阻时可调用 `load_skill("deep_search")` 展开完整策略。
+2. **只按本端已证实的硬约束独立检索**：不要把另一端尚未闭环的猜测词绑死在查询里；先挖出真实候选名与特征属性，留给下游交叉对撞。
+3. 检查搜索回执里的 `source_errors` 和 `empty_reason`：若是源报错，换词重试，绝不误判为“不存在”。
+4. 若网页实证了某实体的其他正式名/别名，必须完整记入最终 JSON 的 `aliases` 中。
+5. 发现多个合理候选时全部列出，交给下游 `verifier` 独立反向核验。
+6. 遇阻时可调用 `load_skill("deep_search")` 展开完整策略。
 
 完成搜查后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
 {{"summary": "简洁实证结论（附 [C#] 引用）", "candidates": ["候选1", "候选2"], "aliases": {{"候选1": ["别名A", "英文名"]}}, "citation_ids": ["C1", "C2"]}}"""
@@ -319,6 +320,11 @@ async def run_subagent(
 
     local_tokens = 0
     local_tool_calls = 0
+    search_quota = (
+        cfg.guardrails.max_searches_per_explorer
+        if agent_type == "explorer"
+        else cfg.guardrails.max_searches_per_verifier
+    )
     seen_urls: set[str] = set()
     cids_seen: list[str] = []
     aliases_seen: dict[str, list[str]] = {}
@@ -334,6 +340,22 @@ async def run_subagent(
     async def web_search_tool(query: str, objective: str = "") -> str:
         """执行多源网络搜索 → 快模型重排 → 并发抓取 → 提取事实、别名与引用 ID。"""
         nonlocal local_tool_calls
+        if local_tool_calls >= search_quota:
+            emitter.emit(
+                "middleware_block",
+                parent_id=span_id,
+                agent=agent_label,
+                title=f"子代理搜索配额已满 ({local_tool_calls}/{search_quota})，转入总结",
+                status="warn",
+                data={"reason": "subagent_search_quota_exceeded", "quota": search_quota},
+            )
+            return json.dumps(
+                {
+                    "error": f"subagent_search_quota_exceeded({local_tool_calls}/{search_quota})",
+                    "note": "本隔间搜索配额已用完，请立即停止调工具，仅基于已拿到证据输出 JSON 总结。",
+                },
+                ensure_ascii=False,
+            )
         ok, reason = budget.check()
         if not ok:
             return json.dumps({"error": f"budget_exhausted:{reason}"}, ensure_ascii=False)
@@ -459,6 +481,7 @@ async def run_subagent(
                 break
 
             ended_with_tools = True
+            quota_hit = False
             for tc in tcs:
                 name = str(tc.get("name") or "")
                 tc_id = str(tc.get("id") or f"{task_id}_{turn}_{name}")
@@ -476,7 +499,12 @@ async def run_subagent(
                     out = await tool_map[name].ainvoke(args)
                 except Exception as exc:
                     out = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
-                messages.append(ToolMessage(tool_call_id=tc_id, name=name, content=str(out)))
+                out_str = str(out)
+                if "subagent_search_quota_exceeded" in out_str:
+                    quota_hit = True
+                messages.append(ToolMessage(tool_call_id=tc_id, name=name, content=out_str))
+            if quota_hit:
+                break
 
         # 修复空总结 Bug：若耗尽 max_turns 仍停在工具调用，或未产生有效正文，追加一次无工具强制总结回合
         if ended_with_tools or not final_text:
