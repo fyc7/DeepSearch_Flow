@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import threading
 import time
 import uuid
@@ -38,6 +39,8 @@ async def execute_run(
     run_id: Optional[str] = None,
     parent_run_id: str = "",
     resume_checkpoint_step: str = "",
+    max_total_steps: Optional[int] = None,
+    max_total_tool_calls: Optional[int] = None,
     lead_llm: Optional[Any] = None,
     flash_llm: Optional[Any] = None,
     searcher: Optional[Any] = None,
@@ -82,10 +85,19 @@ async def execute_run(
 
     from .middlewares import BudgetGuard
 
+    guardrails_eff = cfg.guardrails
+    if max_total_steps is not None or max_total_tool_calls is not None:
+        guardrails_eff = dataclasses.replace(
+            cfg.guardrails,
+            max_total_steps=max(1, int(max_total_steps)) if max_total_steps is not None else cfg.guardrails.max_total_steps,
+            max_total_tool_calls=max(1, int(max_total_tool_calls)) if max_total_tool_calls is not None else cfg.guardrails.max_total_tool_calls,
+        )
+    run_cfg = dataclasses.replace(cfg, guardrails=guardrails_eff)
+
     t0 = time.perf_counter()
     citations = CitationRegistry()
     tokens = TokenTotals()
-    budget = BudgetGuard(cfg.guardrails, start_perf=t0)
+    budget = BudgetGuard(run_cfg.guardrails, start_perf=t0)
     resume_node = "brief_plan"
     initial_state: dict[str, Any] = {"question": question}
     initial_hyp_checks = 0
@@ -121,7 +133,7 @@ async def execute_run(
         skills = SkillRegistry(cfg.skills_dir)
 
         graph, metrics = build_flow_runtime(
-            cfg=cfg,
+            cfg=run_cfg,
             lead_llm=lead_model,
             flash_llm=flash_model,
             searcher=multi_searcher,
@@ -240,6 +252,8 @@ class BatchManager:
                         ground_truth=job.get("ground_truth", ""),
                         parent_run_id=job.get("parent_run_id", ""),
                         resume_checkpoint_step=job.get("resume_checkpoint_step", ""),
+                        max_total_steps=job.get("max_total_steps"),
+                        max_total_tool_calls=job.get("max_total_tool_calls"),
                         cancel_event=self.cancel_event,
                         on_emitter=_hook,
                     )

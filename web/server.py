@@ -31,15 +31,21 @@ class RunRequest(BaseModel):
     question_id: str = ""
     question: str = ""
     repeat: int = Field(default=1, ge=1, le=20)
+    max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
+    max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
 
 
 class EvalRequest(BaseModel):
     limit: int = Field(default=11, ge=1, le=11)
+    max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
+    max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
 
 
 class ResumeRequest(BaseModel):
     parent_run_id: str
     checkpoint_step: str
+    max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
+    max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
 
 
 @app.get("/")
@@ -176,13 +182,25 @@ async def api_start_run(req: RunRequest):
     manager.cfg = runtime_cfg
     questions = {q["question_id"]: q for q in load_questions(runtime_cfg)}
     if req.question.strip():
-        job_base = {"question_id": "custom", "question": req.question.strip(), "ground_truth": ""}
+        job_base = {
+            "question_id": "custom",
+            "question": req.question.strip(),
+            "ground_truth": "",
+            "max_total_steps": req.max_total_steps,
+            "max_total_tool_calls": req.max_total_tool_calls,
+        }
     else:
         qid = (req.question_id or "Q4").upper()
         row = questions.get(qid)
         if row is None:
             raise HTTPException(status_code=404, detail=f"未找到题号 {qid}")
-        job_base = {"question_id": row["question_id"], "question": row["question"], "ground_truth": row["answer"]}
+        job_base = {
+            "question_id": row["question_id"],
+            "question": row["question"],
+            "ground_truth": row["answer"],
+            "max_total_steps": req.max_total_steps,
+            "max_total_tool_calls": req.max_total_tool_calls,
+        }
     jobs = [dict(job_base) for _ in range(req.repeat)]
     try:
         info = manager.start_jobs(jobs, label=f"{job_base['question_id']} ×{req.repeat}")
@@ -199,7 +217,13 @@ async def api_start_eval(req: EvalRequest):
     manager.cfg = runtime_cfg
     rows = load_questions(runtime_cfg)[: req.limit]
     jobs = [
-        {"question_id": r["question_id"], "question": r["question"], "ground_truth": r["answer"]}
+        {
+            "question_id": r["question_id"],
+            "question": r["question"],
+            "ground_truth": r["answer"],
+            "max_total_steps": req.max_total_steps,
+            "max_total_tool_calls": req.max_total_tool_calls,
+        }
         for r in rows
     ]
     try:
@@ -227,6 +251,8 @@ async def api_resume_run(req: ResumeRequest):
         "ground_truth": meta.ground_truth,
         "parent_run_id": meta.run_id,
         "resume_checkpoint_step": req.checkpoint_step,
+        "max_total_steps": req.max_total_steps,
+        "max_total_tool_calls": req.max_total_tool_calls,
     }
     try:
         info = manager.start_jobs([job], label=f"续跑 {meta.question_id or meta.run_id} ({req.checkpoint_step})")

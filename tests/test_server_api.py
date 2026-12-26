@@ -65,3 +65,7 @@ def test_web_ui_and_api_smoke(tmp_path: Path, monkeypatch):
 
     r_stop = client.post("/api/stop")
     assert r_stop.status_code == 200
+
+    # 验证手动预算覆盖字段校验（非法负数/0 返回 422）
+    assert client.post("/api/run", json={"question_id": "Q4", "max_total_steps": 0}).status_code == 422
+    assert client.post("/api/run", json={"question_id": "Q4", "max_total_tool_calls": 9999}).status_code == 422

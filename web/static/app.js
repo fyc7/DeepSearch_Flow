@@ -91,6 +91,12 @@ async function loadOverview() {
   if (prevVal) sel.value = prevVal;
   else if (data.matrix.some((m) => m.question_id === "Q4")) sel.value = "Q4";
 
+  if (!state._limitsInitialized && data.guardrails) {
+    $("max-steps-input").value = data.guardrails.max_total_steps || 18;
+    $("max-tools-input").value = data.guardrails.max_total_tool_calls || 45;
+    state._limitsInitialized = true;
+  }
+
   const isRun = Boolean(data.batch && data.batch.running);
   $("btn-stop").disabled = !isRun;
   $("btn-run").disabled = isRun;
@@ -641,7 +647,7 @@ function renderInspector() {
         await fetchJSON("/api/resume", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ parent_run_id: d.meta.run_id, checkpoint_step: btn.dataset.step }),
+          body: JSON.stringify({ parent_run_id: d.meta.run_id, checkpoint_step: btn.dataset.step, ...readRunLimits() }),
         });
         await pollUntilStarted(prevTop);
       } catch (err) {
@@ -649,6 +655,12 @@ function renderInspector() {
       }
     });
   });
+}
+
+function readRunLimits() {
+  const maxSteps = Math.max(1, Math.min(200, Number($("max-steps-input").value || 18)));
+  const maxTools = Math.max(1, Math.min(500, Number($("max-tools-input").value || 45)));
+  return { max_total_steps: maxSteps, max_total_tool_calls: maxTools };
 }
 
 async function pollUntilStarted(prevTopId = "") {
@@ -711,7 +723,7 @@ function wireEvents() {
       await fetchJSON("/api/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question_id: qid, repeat }),
+        body: JSON.stringify({ question_id: qid, repeat, ...readRunLimits() }),
       });
       await pollUntilStarted(prevTop);
     } catch (err) { alert(err.message); }
@@ -722,7 +734,7 @@ function wireEvents() {
       await fetchJSON("/api/eval", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ limit: 11 }),
+        body: JSON.stringify({ limit: 11, ...readRunLimits() }),
       });
       await pollUntilStarted(prevTop);
     } catch (err) { alert(err.message); }
