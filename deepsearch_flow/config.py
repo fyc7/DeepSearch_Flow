@@ -188,7 +188,10 @@ def build_chat_llm(spec: ModelSpec):
         "max_tokens": spec.max_tokens,
     }
     if spec.enable_thinking:
-        kwargs["extra_body"] = {"enable_thinking": True}
+        if "deepseek.com" in (spec.base_url or "").lower():
+            kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
+        else:
+            kwargs["extra_body"] = {"enable_thinking": True}
     return ChatOpenAI(**kwargs)
 
 
