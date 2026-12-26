@@ -319,6 +319,13 @@ body {
 }
 .trace-row:hover { border-color: var(--border-strong); }
 .trace-row.active { border-color: var(--accent); background: var(--accent-bg); }
+.trace-row.active .trace-title,
+.trace-row.active .trace-subline {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+}
 .trace-row.key-group { padding: 9px 11px; }
 .trace-row.nested {
   margin-left: 26px;

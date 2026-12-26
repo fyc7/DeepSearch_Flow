@@ -21,6 +21,11 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
+function clip(s, n) {
+  const txt = String(s ?? "").replace(/\s+/g, " ").trim();
+  return txt.length > n ? `${txt.slice(0, n)}…` : txt;
+}
+
 function fmtMs(ms) {
   if (ms === null || ms === undefined) return "—";
   if (ms < 1000) return `${ms}ms`;
@@ -285,7 +290,7 @@ function renderRunHeader() {
         const cls = ok ? "ok" : (m.status === "running" ? "" : "no");
         const icon = ok ? "✓" : (m.status === "running" ? "·" : "✗");
         const cid = c.citation_id ? ` [${esc(c.citation_id)}]` : "";
-        return `<span class="chk-pill ${cls}" title="${esc(c.evidence)}">${icon} ${esc((c.constraint || "").slice(0, 26))}${cid}</span>`;
+        return `<span class="chk-pill ${cls}" title="${esc(c.evidence)}">${icon} ${esc(clip(c.constraint || "", 26))}${cid}</span>`;
       }).join("")}</div>`
     : "";
 
@@ -296,7 +301,7 @@ function renderRunHeader() {
         const att = h.attempts ? ` ${h.attempts}/${h.max_attempts || 3}` : "";
         const cid = (h.citation_ids || []).length && h.status === "verified" ? ` [${esc(h.citation_ids[0])}]` : "";
         const tip = [h.evidence || h.claim, (h.rewrite_queries || []).length ? `改写建议: ${h.rewrite_queries.join(" / ")}` : ""].filter(Boolean).join(" | ");
-        return `<span class="chk-pill ${cls}" title="${esc(tip)}">${esc(h.id)} ${icon}${att} ${esc((h.claim || "").slice(0, 20))}${cid}</span>`;
+        return `<span class="chk-pill ${cls}" title="${esc(tip)}">${esc(h.id)} ${icon}${att} ${esc(clip(h.claim || "", 22))}${cid}</span>`;
       }).join("")}</div>`
     : "";
 
@@ -393,13 +398,17 @@ function buildTimelineNodes(events) {
 
     // 子代理隔间：折叠成 1 条主线卡片，内部搜索/重排/抓取/技能全归入 children
     if (t === "subagent_start") {
+      const prefix = `${d.agent_type || "subagent"} (${d.context_mode || "isolated"})${d.draft_id ? ` · 副本 ${d.draft_id}` : ""}：`;
+      const fullInst = String(d.instruction || "").replace(/\s+/g, " ").trim();
       const grp = {
         kind: "subagent",
         id: ag,
         seq: ev.seq,
         agent: ag,
-        title: `${d.agent_type || "subagent"} (${d.context_mode || "isolated"})${d.draft_id ? ` · 副本 ${d.draft_id}` : ""}：${(d.instruction || "").slice(0, 48)}`,
+        title: `${prefix}${clip(fullInst, 64)}`,
+        fullTitle: `${prefix}${fullInst}`,
         subline: "运行中…",
+        fullSubline: "运行中…",
         status: "running",
         verdict: null,
         offset_ms: ev.offset_ms || 0,
@@ -422,12 +431,19 @@ function buildTimelineNodes(events) {
       const cands = (d.candidates || []).slice(0, 3).join("、");
       const cids = (d.citation_ids || []).length;
       const errs = Object.keys(d.source_errors || {}).length;
-      const parts = [];
-      if (d.summary) parts.push(d.summary.slice(0, 68));
-      else if (cands) parts.push(`候选: ${cands}`);
-      if (cids) parts.push(`${cids}条引用`);
-      if (errs) parts.push(`⚠${errs}次源报错`);
-      grp.subline = parts.join(" · ") || "已完成";
+      const shortParts = [];
+      const fullParts = [];
+      if (d.summary) {
+        shortParts.push(clip(d.summary, 96));
+        fullParts.push(String(d.summary).trim());
+      } else if (cands) {
+        shortParts.push(`候选: ${cands}`);
+        fullParts.push(`候选: ${(d.candidates || []).join("、")}`);
+      }
+      if (cids) { shortParts.push(`${cids}条引用`); fullParts.push(`${cids}条引用`); }
+      if (errs) { shortParts.push(`⚠${errs}次源报错`); fullParts.push(`⚠${errs}次源报错`); }
+      grp.subline = shortParts.join(" · ") || "已完成";
+      grp.fullSubline = fullParts.join(" · ") || "已完成";
       continue;
     }
 
@@ -493,34 +509,51 @@ function buildTimelineNodes(events) {
 
     if (isKey) {
       let subline = "";
+      let fullSubline = "";
       if (t === "node_end" && ev.span_id === "brief_plan") {
         subline = `硬约束 ${(d.hard_constraints || []).length} 条 · 待验猜测 ${(d.hypotheses || []).length} 条（默认 pending）`;
       } else if (t === "lead_turn") {
-        const calls = (d.tool_calls || []).map((c) => {
+        const fullCalls = (d.tool_calls || []).map((c) => {
           const a = c.args || {};
-          if (c.name === "task") return `${a.agent_type || "sub"}: ${(a.instruction || "").slice(0, 26)}`;
-          if (c.name === "verify_hypothesis") return `核验猜测 ${a.hypothesis_id}`;
-          if (c.name === "add_hypothesis") return `新增猜测: ${(a.claim || "").slice(0, 24)}`;
+          if (c.name === "task") return `${a.agent_type || "sub"}: ${String(a.instruction || "").replace(/\s+/g, " ").trim()}`;
+          if (c.name === "verify_hypothesis") return `核验猜测 ${a.hypothesis_id}` + (a.query ? `（${a.query}）` : "");
+          if (c.name === "add_hypothesis") return `新增猜测: ${a.claim || ""}`;
           if (c.name === "submit_answer") return `交卷: ${a.final_answer || ""}`;
           return c.name;
         });
-        subline = calls.join(" ｜ ") || (d.content || "").slice(0, 70);
+        const shortCalls = (d.tool_calls || []).map((c) => {
+          const a = c.args || {};
+          if (c.name === "task") return `${a.agent_type || "sub"}: ${clip(a.instruction || "", 56)}`;
+          if (c.name === "verify_hypothesis") return `核验猜测 ${a.hypothesis_id}`;
+          if (c.name === "add_hypothesis") return `新增猜测: ${clip(a.claim || "", 40)}`;
+          if (c.name === "submit_answer") return `交卷: ${a.final_answer || ""}`;
+          return c.name;
+        });
+        fullSubline = fullCalls.join(" ｜ ") || String(d.content || "").trim();
+        subline = shortCalls.join(" ｜ ") || clip(d.content || "", 90);
       } else if (t === "node_end" && ev.span_id === "finalize") {
-        subline = (d.rationale || "").slice(0, 80);
+        fullSubline = String(d.rationale || "").trim();
+        subline = clip(fullSubline, 110);
       } else if (t === "hypothesis_verified") {
         const rw = (d.rewrite_queries || []).length ? ` ｜ 改写建议: ${d.rewrite_queries.join(" / ")}` : "";
         const prio = d.retry_priority ? " [优先重试]" : "";
-        subline = `${d.evidence || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""}${prio}${rw}`;
+        fullSubline = `${d.evidence || ""}${(d.citation_ids || []).length ? ` [${d.citation_ids.join(",")}]` : ""}${prio}${rw}`;
+        subline = fullSubline;
       } else if (t === "hypothesis_split") {
-        subline = `剩余未证实部分「${(d.child?.claim || "").slice(0, 48)}」已暂放，遇新线索自动唤起`;
+        fullSubline = `剩余未证实部分「${d.child?.claim || ""}」已暂放，遇新线索自动唤起`;
+        subline = `剩余未证实部分「${clip(d.child?.claim || "", 64)}」已暂放，遇新线索自动唤起`;
       } else if (t === "hypothesis_awoken") {
-        subline = `新线索命中：${(d.hits || []).join("、")}，已重新激活为 pending`;
+        fullSubline = `新线索命中：${(d.hits || []).join("、")}，已重新激活为 pending`;
+        subline = fullSubline;
       } else if (t === "rejected_clue_added") {
-        subline = `确凿反证 ${(d.citation_ids || []).join(",")}：${(d.reason || "").slice(0, 70)}`;
+        fullSubline = `确凿反证 ${(d.citation_ids || []).join(",")}：${d.reason || ""}`;
+        subline = `确凿反证 ${(d.citation_ids || []).join(",")}：${clip(d.reason || "", 90)}`;
       } else if (t === "hypothesis_added") {
-        subline = `映射约束：${d.mapped_constraint || "—"}`;
+        fullSubline = `映射约束：${d.mapped_constraint || "—"}`;
+        subline = fullSubline;
       } else if (t === "middleware_block") {
-        subline = (d.issues ? d.issues.join("；") : d.reason || "").slice(0, 80);
+        fullSubline = d.issues ? d.issues.join("；") : d.reason || "";
+        subline = clip(fullSubline, 100);
       }
       nodes.push({
         kind: "key",
@@ -531,6 +564,7 @@ function buildTimelineNodes(events) {
         type: t,
         title: ev.title,
         subline,
+        fullSubline: fullSubline || subline,
         status: ev.status,
         offset_ms: ev.offset_ms || 0,
         elapsed_ms: ev.elapsed_ms,
@@ -602,10 +636,12 @@ function renderTraceList() {
           <div class="trace-title-cell">
             ${caret}
             ${agentBadge(node.agent)}
-            <span class="trace-title" style="font-weight:500;" title="${esc(node.title)}">${esc(node.title)}</span>
+            <span class="trace-title" style="font-weight:500;" title="${esc(node.fullTitle || node.title)}">${esc(isActive ? (node.fullTitle || node.title) : node.title)}</span>
             ${stBadge} ${verdictBadge} ${childCount}
           </div>
-          ${node.subline ? `<div class="trace-subline" style="padding-left:25px;" title="${esc(node.subline)}">${esc(node.subline)}</div>` : ""}
+          ${(isActive ? (node.fullSubline || node.subline) : node.subline)
+            ? `<div class="trace-subline" style="padding-left:25px;" title="${esc(node.fullSubline || node.subline)}">${esc(isActive ? (node.fullSubline || node.subline) : node.subline)}</div>`
+            : ""}
         </div>
         <div class="wf-track">
           <div class="wf-bar ${barCls}" style="left:${leftPct.toFixed(1)}%;width:${widthPct.toFixed(1)}%"></div>

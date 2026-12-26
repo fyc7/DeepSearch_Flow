@@ -14,6 +14,15 @@ git revert <commit_sha>
 
 ---
 
+## v0.6.7 (2026-12-26) — 彻底去泄露通用化 + 高把握高消元原则 + UI 完整展示修复
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **零题库泄露**（`skills/deep_search/SKILL.md`、`deepsearch_flow/graph.py`、`deepsearch_flow/tools/rerank.py`）：清除全部残留的 `Q4` 实体示例（`Bucky / 雄鹿 / 重炮`、`Elo / Riot / 腾讯`、`星桥纪 / 激战 2`），统一替换为与 `Q1–Q11` 均无关的通用示例。
+- **高把握高消元选猜原则**（`deepsearch_flow/graph.py`）：在 `BRIEF_PROMPT` / `LEAD_SYSTEM` 显式强化优先挑选「候选集合最小、最容易枚举、把握最大且消除范围最大」的一端切入与反向突破。
+- **UI 显式截断修复**（`web/static/app.js`、`web/static/styles.css`）：新增带 `…` 的 `clip()` 函数消除无提示半截切断；保存未截断 `fullSubline`，点击选中任意节点时就地自动展开完整标题与摘要（不再吞字）。
+
+---
+
 ## v0.6.6 (2026-12-26) — B 组阶梯核验：第 3 次无源报错未决自动升档为深度 `verifier`
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。
