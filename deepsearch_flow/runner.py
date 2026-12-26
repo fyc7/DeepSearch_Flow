@@ -124,7 +124,86 @@ def infer_run_version(
 _TAG_REF_RE = re.compile(r"tag:\s*([^,)]+)")
 _COMMIT_PREFIX_RE = re.compile(r"^(feat|fix|chore|refactor|docs|test|perf)(?:\([^)]*\))?:\s*", re.IGNORECASE)
 _COMMIT_VER_RE = re.compile(r"^v?\d+\.\d+\.\d+\s*")
+_NOTE_HDR_RE = re.compile(r"^##\s+(v\d+\.\d+\.\d+)\b[^\n]*?[—–]\s*(.+)$")
 _GRAPH_CACHE: dict[str, Any] = {"ts": 0.0, "nodes": [], "edges": []}
+_NOTES_CACHE: dict[str, Any] = {"ts": 0.0, "notes": {}}
+
+
+def _parse_md_release_notes(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    cur_ver = ""
+    cur_title = ""
+    cur_lines: list[str] = []
+
+    def _flush() -> None:
+        if not cur_ver:
+            return
+        details: list[str] = []
+        for raw in cur_lines:
+            ln = raw.strip()
+            if not ln or ln == "---" or ln.startswith("```"):
+                continue
+            if ln.startswith("### "):
+                details.append(f"**{ln[4:].strip()}**")
+                continue
+            cleaned = re.sub(r"^[-*]\s+", "", ln)
+            cleaned = re.sub(r"^\d+\.\s+", "", cleaned)
+            if cleaned.startswith("完整精简记录见"):
+                continue
+            if cleaned:
+                details.append(cleaned)
+        out[cur_ver] = {"title": cur_title.strip(), "details": details, "source": path.name}
+
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m = _NOTE_HDR_RE.match(line.strip())
+        if m:
+            _flush()
+            cur_ver = m.group(1).strip()
+            cur_title = m.group(2).strip()
+            cur_lines = []
+        elif line.strip() == "---" and cur_ver:
+            _flush()
+            cur_ver = ""
+            cur_title = ""
+            cur_lines = []
+        elif cur_ver:
+            cur_lines.append(line)
+    _flush()
+    return out
+
+
+def _load_release_notes(*, force_refresh: bool = False) -> dict[str, dict[str, Any]]:
+    """合并 改进日志.md 与 CHANGELOG.md 的中文版本标题与详细改动条（10s 缓存）。"""
+    now = time.monotonic()
+    if not force_refresh and _NOTES_CACHE["ts"] and (now - _NOTES_CACHE["ts"] < 10.0):
+        return dict(_NOTES_CACHE["notes"])
+    cl_notes = _parse_md_release_notes(PROJECT_ROOT / "CHANGELOG.md")
+    il_notes = _parse_md_release_notes(PROJECT_ROOT / "改进日志.md")
+    merged: dict[str, dict[str, Any]] = {}
+    for ver in set(cl_notes.keys()) | set(il_notes.keys()):
+        il = il_notes.get(ver)
+        cl = cl_notes.get(ver)
+        if il and cl:
+            # 优先采用 改进日志.md 的精炼中文标题与问题/改动/验证结构，并补充 CHANGELOG 独有细节
+            title = il["title"] or cl["title"]
+            details = list(il["details"])
+            seen_norm = {re.sub(r"[\s`*]+", "", d) for d in details}
+            if len(details) < 2:
+                for d in cl["details"]:
+                    k = re.sub(r"[\s`*]+", "", d)
+                    if k and k not in seen_norm:
+                        details.append(d)
+                        seen_norm.add(k)
+            merged[ver] = {"title": title, "details": details, "source": "改进日志.md"}
+        elif il:
+            merged[ver] = il
+        elif cl:
+            merged[ver] = cl
+    _NOTES_CACHE["ts"] = now
+    _NOTES_CACHE["notes"] = merged
+    return dict(merged)
 
 
 def _clean_commit_subject(subject: str, tag: str) -> tuple[str, str]:
@@ -270,6 +349,7 @@ def load_version_lineage(runs: list[dict[str, Any]]) -> dict[str, Any]:
         )
 
     out_nodes: list[dict[str, Any]] = []
+    notes_map = _load_release_notes()
     for n in base_nodes:
         ver = n["version"]
         items = runs_by_ver.get(ver, [])
@@ -277,9 +357,16 @@ def load_version_lineage(runs: list[dict[str, Any]]) -> dict[str, Any]:
         budget_cnt = sum(1 for r in items if r.get("status") == "budget_exhausted")
         running_cnt = sum(1 for r in items if r.get("status") == "running")
         resumed_in = [e for e in resume_edges if e["child_version"] == ver]
+        note = notes_map.get(ver) or {}
+        zh_title = str(note.get("title") or "").strip()
+        zh_details = list(note.get("details") or [])
         out_nodes.append(
             {
                 **n,
+                "git_subject": n.get("raw_subject", ""),
+                "title": zh_title or n["title"],
+                "details": zh_details,
+                "detail_source": str(note.get("source") or "git"),
                 "run_count": len(items),
                 "passed": passed,
                 "budget_exhausted": budget_cnt,
@@ -324,6 +411,7 @@ async def execute_run(
     resume_checkpoint_step: str = "",
     max_total_steps: Optional[int] = None,
     max_total_tool_calls: Optional[int] = None,
+    max_total_seconds: Optional[float] = None,
     lead_llm: Optional[Any] = None,
     flash_llm: Optional[Any] = None,
     mentor_llm: Optional[Any] = None,
@@ -356,6 +444,7 @@ async def execute_run(
         cfg.guardrails,
         max_total_steps=max(1, int(max_total_steps)) if max_total_steps is not None else cfg.guardrails.max_total_steps,
         max_total_tool_calls=max(1, int(max_total_tool_calls)) if max_total_tool_calls is not None else cfg.guardrails.max_total_tool_calls,
+        max_total_seconds=max(30.0, float(max_total_seconds)) if max_total_seconds is not None else cfg.guardrails.max_total_seconds,
     )
     emitter.emit(
         "run_start",
@@ -563,6 +652,7 @@ class BatchManager:
                         resume_checkpoint_step=job.get("resume_checkpoint_step", ""),
                         max_total_steps=job.get("max_total_steps"),
                         max_total_tool_calls=job.get("max_total_tool_calls"),
+                        max_total_seconds=job.get("max_total_seconds"),
                         cancel_event=self.cancel_event,
                         on_emitter=_hook,
                     )

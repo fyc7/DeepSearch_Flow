@@ -1241,6 +1241,12 @@ function fmtShortTime(iso) {
   return m ? `${m[2]}-${m[3]} ${m[4]}` : String(iso).slice(0, 16);
 }
 
+function fmtInlineMd(s) {
+  return esc(s)
+    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+
 function renderLineageViews() {
   const data = state.lineage;
   const lp = $("lineage-panel");
@@ -1470,7 +1476,7 @@ function renderLineageViews() {
             <span class="lin-date">${esc(fmtShortTime(n.date))}</span>
             <span class="lin-stat-pill ${n.run_count ? "on" : ""}">${esc(stats.length ? stats.join(" · ") : "未实跑")}</span>
           </div>
-          <div class="lin-node-title">${esc(n.title)}</div>
+          <div class="lin-node-title">${esc(n.title)}${(n.details || []).length ? ` <span class="lin-more-hint">（点开看 ${n.details.length} 条详情）</span>` : ""}</div>
         </div>
       `;
     })
@@ -1491,6 +1497,16 @@ function renderLineageViews() {
     const resumeHtml = resumesHere.length
       ? `<div class="lin-detail-row"><span class="kv-k">续跑血缘</span><div class="lin-chips-wrap">${resumesHere.slice(0, 12).map((e) => `<span class="badge b-muted">${esc(e.parent_version)}/${esc(e.child_qid)} → ${esc(e.child_version)} @ ${esc(e.step || "cp")}</span>`).join("")}</div></div>`
       : "";
+    const detailsList = selNode.details || [];
+    const detailsHtml = detailsList.length
+      ? `<details class="lin-details-box" open>
+          <summary class="lin-details-summary">详细改进说明（${detailsList.length} 条 · 来源：${esc(selNode.detail_source || "文档")}）</summary>
+          <ul class="lin-detail-list">
+            ${detailsList.map((ln) => `<li>${fmtInlineMd(ln)}</li>`).join("")}
+          </ul>
+          ${selNode.git_subject ? `<div class="lin-detail-meta-git">Git 提交：<code>${esc(selNode.short_sha)}</code> · ${esc(selNode.git_subject)}</div>` : ""}
+        </details>`
+      : `<div class="lin-detail-meta-git">Git 提交：<code>${esc(selNode.short_sha)}</code> · ${esc(selNode.raw_subject)}</div>`;
     detailHtml = `
       <div class="lin-detail-card">
         <div class="lin-detail-head">
@@ -1505,7 +1521,8 @@ function renderLineageViews() {
             <button type="button" class="btn btn-primary" id="btn-lin-back-top">返回运行视图</button>
           </div>
         </div>
-        <div class="lin-detail-msg">${esc(selNode.raw_subject)}</div>
+        <div class="lin-detail-msg">${fmtInlineMd(selNode.title)}</div>
+        ${detailsHtml}
         <div class="lin-detail-row"><span class="kv-k">上游父版本</span><div class="lin-chips-wrap">${pLinks}</div></div>
         <div class="lin-detail-row"><span class="kv-k">下游演进</span><div class="lin-chips-wrap">${cLinks}</div></div>
         <div class="lin-detail-row"><span class="kv-k">本版实跑 (${selNode.run_count})</span><div class="lin-chips-wrap">${runChips}</div></div>

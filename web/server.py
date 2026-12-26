@@ -67,6 +67,7 @@ class RunRequest(BaseModel):
     repeat: int = Field(default=1, ge=1, le=20)
     max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
     max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
+    max_total_seconds: Optional[float] = Field(default=None, ge=30, le=3600)
 
 
 class EvalRequest(BaseModel):
@@ -74,6 +75,7 @@ class EvalRequest(BaseModel):
     question_ids: Optional[list[str]] = Field(default=None, min_length=1, max_length=11)
     max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
     max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
+    max_total_seconds: Optional[float] = Field(default=None, ge=30, le=3600)
 
 
 class ResumeRequest(BaseModel):
@@ -81,6 +83,7 @@ class ResumeRequest(BaseModel):
     checkpoint_step: str
     max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
     max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
+    max_total_seconds: Optional[float] = Field(default=None, ge=30, le=3600)
 
 
 @app.get("/")
@@ -232,6 +235,7 @@ async def api_start_run(req: RunRequest):
             "ground_truth": "",
             "max_total_steps": req.max_total_steps,
             "max_total_tool_calls": req.max_total_tool_calls,
+            "max_total_seconds": req.max_total_seconds,
         }
     else:
         qid = (req.question_id or "Q4").upper()
@@ -244,6 +248,7 @@ async def api_start_run(req: RunRequest):
             "ground_truth": row["answer"],
             "max_total_steps": req.max_total_steps,
             "max_total_tool_calls": req.max_total_tool_calls,
+            "max_total_seconds": req.max_total_seconds,
         }
     jobs = [dict(job_base) for _ in range(req.repeat)]
     try:
@@ -275,6 +280,7 @@ async def api_start_eval(req: EvalRequest):
             "ground_truth": r["answer"],
             "max_total_steps": req.max_total_steps,
             "max_total_tool_calls": req.max_total_tool_calls,
+            "max_total_seconds": req.max_total_seconds,
         }
         for r in rows
     ]
@@ -306,6 +312,7 @@ async def api_resume_run(req: ResumeRequest):
         "resume_checkpoint_step": req.checkpoint_step,
         "max_total_steps": req.max_total_steps,
         "max_total_tool_calls": req.max_total_tool_calls,
+        "max_total_seconds": req.max_total_seconds,
     }
     try:
         info = manager.start_jobs([job], label=f"续跑 {meta.question_id or meta.run_id} ({req.checkpoint_step})")

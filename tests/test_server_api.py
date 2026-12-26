@@ -180,3 +180,8 @@ def test_lineage_endpoint_and_resume_edges(tmp_path: Path, monkeypatch):
     n_map = {n["version"]: n for n in body["nodes"]}
     assert n_map["v0.6.8"]["run_count"] == 1 and n_map["v0.6.8"]["passed"] == 1
     assert n_map["v0.6.8"]["resumed_from_versions"] == ["v0.6.7"]
+    # 验证血缘图全部版本标题已中文化且可展开详细说明
+    for ver in ("v0.3.0", "v0.7.1", "v0.7.3", "v0.7.4", "v0.7.5"):
+        assert ver in n_map
+        assert any("\u4e00" <= ch <= "\u9fff" for ch in n_map[ver]["title"]), f"{ver} title not Chinese: {n_map[ver]['title']}"
+        assert len(n_map[ver]["details"]) >= 1, f"{ver} missing details"
