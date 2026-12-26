@@ -4,13 +4,19 @@ from pathlib import Path
 
 from langchain_core.messages import AIMessage
 
-from deepsearch_flow.config import PROJECT_ROOT
+from deepsearch_flow.config import PROJECT_ROOT, RetrievalConfig
 from deepsearch_flow.evaluator import quasi_exact_match
 from deepsearch_flow.schemas import SearchResult
 from deepsearch_flow.skills import SkillRegistry
 from deepsearch_flow.tools.citations import CitationRegistry
 from deepsearch_flow.tools.rerank import rerank_search_results
-from deepsearch_flow.tools.search_tool import DuckDuckGoSearcher, MultiSourceSearcher
+from deepsearch_flow.tools.search_tool import (
+    DuckDuckGoSearcher,
+    ExaSearcher,
+    MultiSourceSearcher,
+    TavilySearcher,
+    build_multi_searcher,
+)
 from deepsearch_flow.workspace import RunWorkspace
 
 
@@ -168,3 +174,61 @@ async def test_free_search_backoff_retry_and_backend_fallback(monkeypatch):
     rows3, err3 = await s3.search_with_error("bad query")
     assert rows3 == [] and err3 is not None
     assert "yahoo=" in err3 and "yahoo#retry=" in err3 and "duckduckgo=" in err3 and "brave=无结果" in err3
+
+
+async def test_tavily_and_exa_searchers_and_builder(monkeypatch):
+    import httpx
+
+    captured: list[tuple[str, dict, dict]] = []
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, timeout=20.0, follow_redirects=True):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            captured.append((url, dict(headers or {}), dict(json or {})))
+            if "tavily" in url:
+                return _FakeResp(
+                    {"results": [{"title": "T-Hit", "url": "https://t.example/1", "content": "tv snippet"}]}
+                )
+            return _FakeResp(
+                {"results": [{"title": "E-Hit", "url": "https://e.example/1", "highlights": ["hl1", "hl2"]}]}
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+
+    t_rows, t_err = await TavilySearcher("tvly-demo", max_results=3).search_with_error("Riot Tencent")
+    assert t_err is None and t_rows[0].source == "tavily" and t_rows[0].snippet == "tv snippet"
+    assert captured[0][0] == "https://api.tavily.com/search"
+    assert captured[0][1]["Authorization"] == "Bearer tvly-demo"
+    assert captured[0][2]["search_depth"] == "basic"
+
+    e_rows, e_err = await ExaSearcher("exa-demo", max_results=3).search_with_error("Arpad Elo")
+    assert e_err is None and e_rows[0].source == "exa" and e_rows[0].snippet == "hl1 hl2"
+    assert captured[1][0] == "https://api.exa.ai/search"
+    assert captured[1][1]["x-api-key"] == "exa-demo"
+    assert captured[1][2]["type"] == "lite"
+
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-demo")
+    monkeypatch.setenv("EXA_API_KEY", "exa-demo")
+    monkeypatch.delenv("SERPER_API_KEY", raising=False)
+    monkeypatch.delenv("IQS_API_KEY", raising=False)
+    monkeypatch.delenv("BOCHA_API_KEY", raising=False)
+    ms = build_multi_searcher(RetrievalConfig(search_sources="serper,iqs,tavily,exa,bocha,duckduckgo"))
+    assert [s.name for s in ms.searchers] == ["tavily", "exa", "duckduckgo"]

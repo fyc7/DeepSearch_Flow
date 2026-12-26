@@ -145,6 +145,103 @@ class BochaSearcher:
         return rows
 
 
+class TavilySearcher:
+    """Tavily Search API（免绑卡每月 1,000 credits；默认 basic=1 credit/次）。"""
+
+    def __init__(
+        self,
+        api_key: str,
+        max_results: int = 5,
+        timeout_s: float = 20.0,
+        search_depth: str = "basic",
+    ):
+        self.name = "tavily"
+        self.api_key = api_key
+        self.max_results = max_results
+        self.timeout_s = timeout_s
+        depth = (search_depth or "basic").strip().lower()
+        self.search_depth = depth if depth in ("basic", "advanced", "fast", "ultra-fast") else "basic"
+
+    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
+                resp = await client.post(
+                    "https://api.tavily.com/search",
+                    headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                    json={
+                        "query": query,
+                        "search_depth": self.search_depth,
+                        "max_results": self.max_results,
+                        "include_answer": False,
+                        "include_raw_content": False,
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as e:
+            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        out: list[SearchResult] = []
+        for item in data.get("results") or []:
+            url = (item.get("url") or "").strip()
+            title = (item.get("title") or url).strip()
+            snippet = (item.get("content") or item.get("snippet") or "").strip() or None
+            if title and url:
+                out.append(SearchResult(title=title, url=url, snippet=snippet, source=self.name))
+        return out[: self.max_results], None
+
+    async def search(self, query: str) -> List[SearchResult]:
+        rows, _ = await self.search_with_error(query)
+        return rows
+
+
+class ExaSearcher:
+    """Exa AI Search API（免绑卡每月 $10；默认 lite 模式约 2,500 次/月，附 highlights）。"""
+
+    def __init__(
+        self,
+        api_key: str,
+        max_results: int = 5,
+        timeout_s: float = 20.0,
+        search_type: str = "lite",
+    ):
+        self.name = "exa"
+        self.api_key = api_key
+        self.max_results = max_results
+        self.timeout_s = timeout_s
+        self.search_type = (search_type or "lite").strip().lower() or "lite"
+
+    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True) as client:
+                resp = await client.post(
+                    "https://api.exa.ai/search",
+                    headers={"x-api-key": self.api_key, "Content-Type": "application/json"},
+                    json={
+                        "query": query,
+                        "type": self.search_type,
+                        "numResults": self.max_results,
+                        "contents": {"highlights": True},
+                    },
+                )
+                resp.raise_for_status()
+                data = resp.json()
+        except Exception as e:
+            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+        out: list[SearchResult] = []
+        for item in data.get("results") or []:
+            url = (item.get("url") or "").strip()
+            title = (item.get("title") or url).strip()
+            hl = [str(x).strip() for x in (item.get("highlights") or []) if str(x).strip()]
+            snippet = " ".join(hl) or ((item.get("text") or "").strip()[:400] or None)
+            if title and url:
+                out.append(SearchResult(title=title, url=url, snippet=snippet, source=self.name))
+        return out[: self.max_results], None
+
+    async def search(self, query: str) -> List[SearchResult]:
+        rows, _ = await self.search_with_error(query)
+        return rows
+
+
 class DuckDuckGoSearcher:
     """免费多后端搜索器（ddgs）：优先 yahoo，短退避重试 1 次后按序切 duckduckgo / brave，并保留每源明细状态。"""
 
@@ -406,6 +503,8 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
     serper_key = os.getenv("SERPER_API_KEY", "").strip()
     iqs_key = os.getenv("IQS_API_KEY", "").strip()
     bocha_key = os.getenv("BOCHA_API_KEY", "").strip()
+    tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
+    exa_key = os.getenv("EXA_API_KEY", "").strip()
 
     for spec in specs:
         if spec in ("serper", "google") and serper_key:
@@ -430,6 +529,24 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
             )
         elif spec == "bocha" and bocha_key:
             searchers.append(BochaSearcher(api_key=bocha_key, max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
+        elif spec == "tavily" and tavily_key:
+            searchers.append(
+                TavilySearcher(
+                    api_key=tavily_key,
+                    max_results=cfg.per_source_results,
+                    timeout_s=cfg.search_timeout_s,
+                    search_depth=os.getenv("TAVILY_SEARCH_DEPTH", "basic").strip().lower() or "basic",
+                )
+            )
+        elif spec == "exa" and exa_key:
+            searchers.append(
+                ExaSearcher(
+                    api_key=exa_key,
+                    max_results=cfg.per_source_results,
+                    timeout_s=cfg.search_timeout_s,
+                    search_type=os.getenv("EXA_SEARCH_TYPE", "lite").strip().lower() or "lite",
+                )
+            )
         elif spec in ("duckduckgo", "ddg"):
             searchers.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
         elif spec in ("wikipedia", "wiki"):

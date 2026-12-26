@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.6.4 (2026-12-26) — 接入 Tavily 与 Exa 免费月度检索源
+
+- 完整精简记录见 [改进日志.md](改进日志.md)。
+- **新增免费月度续杯适配器**（`tools/search_tool.py`、`config.py`、`.env.example`）：内置 `TavilySearcher`（默认 `basic` = 1 credit/次，免卡每月 1,000 次）与 `ExaSearcher`（默认 `lite` 模式，免卡每月 $10 ≈ 2,500 次），默认 `SEARCH_SOURCES` 更新为 `serper,iqs,tavily,exa,bocha,duckduckgo`（填入对应 Key 即自动启用）。
+
+---
+
 ## v0.6.3 (2026-12-26) — 免费多后端搜索重试 + UI 已确认/不符合总览 + 遗留运行态清理
 
 - 完整精简记录见 [改进日志.md](改进日志.md)。
