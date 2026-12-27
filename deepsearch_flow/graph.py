@@ -116,7 +116,7 @@ MENTOR_ALIGN_PROMPT = """你是独立终审老师，仅依据本次提交的引�
 引用原文：{citations_text}
 
 审查规则（任一未过则列入 `issues` 并置 `aligned=false`）：
-1. **指代与对齐**：先在 `target_entity` 写出最终疑问词回指的具体实体（多个相近实体须逐一区分），答案必须严格对应它。
+1. **指代与对齐**：先在 `target_entity` 写出最终疑问词回指的具体实体（多个相近实体须逐一区分），答案必须严格对应它；若不唯一，`final_answer` 仅放最可能极简主答案，不唯一说明放 `rationale`。
 2. **实证与算式**：`verified` 项须由引用原文直接推出（不偷换主语、不缺半句）；含数值或年份间隔约束时须显式写出 `A + Δ = B` 验算，不成立即驳回。
 3. **否定条件**：明确排他条件须有直接反证或完整列表；“尚无已知证据”类条件不强求显式否定句，改核“候选+属性”定向反查与来源覆盖度，并注明边界。
 4. **主干桥接 vs 旁支约束**：通向 `target_entity` 的必经主干缺失必须驳回；不影响唯一性的旁支缺失可标 `unverified` 并说明未闭环。
@@ -135,7 +135,7 @@ FINALIZE_PROMPT = """搜索已收口，请仅基于真实证据总结（严禁�
 
 规则：
 1. `constraint_checklist` 须 1:1 原样覆盖全部硬约束；有直接原文支撑才标 `verified` 并填 `citation_id`，否则 `unverified`。
-2. `final_answer` 给出极简短答案（证据严重不足可留空）。
+2. `final_answer` 给出极简短答案（若不唯一，仅放最可能主答案，说明放 `rationale`；证据严重不足可留空）。
 3. `rationale` 分开写“已证实”与“未闭环缺口”。
 只输出合法 JSON：
 {{"final_answer": "", "rationale": "", "citation_ids": ["C1"], "constraint_checklist": [{{"constraint": "原硬约束", "status": "verified|unverified", "evidence": "依据", "citation_id": "C1"}}]}}"""
@@ -178,13 +178,30 @@ def validate_evidence_chain(
     valid_ids = {r.id.upper() for r in citations.all_records() if r.url.startswith(("http://", "https://")) and r.quote}
 
     for raw in constraint_checklist or []:
+        if hasattr(raw, "model_dump"):
+            raw = raw.model_dump()
         if not isinstance(raw, dict):
             continue
+        raw_status = str(raw.get("status") or "").strip().lower()
+        if raw_status in ("verified", "satisfied", "supported", "pass", "passed", "true") or (
+            not raw_status and raw.get("satisfied") is True
+        ):
+            norm_status: Literal["verified", "unverified"] = "verified"
+        else:
+            norm_status = "unverified"
+        cid = str(raw.get("citation_id") or "").strip().upper()
+        if (not cid or cid not in valid_ids) and isinstance(raw.get("citation_ids"), list):
+            cand_list = [str(x).strip().upper() for x in raw["citation_ids"] if str(x).strip()]
+            valid_hit = next((x for x in cand_list if x in valid_ids), "")
+            cid = valid_hit or (cand_list[0] if cand_list else cid)
+        ev_text = str(
+            raw.get("evidence") or raw.get("detail") or raw.get("note") or raw.get("reason") or ""
+        ).strip()[:240]
         item = ConstraintCheck(
             constraint=str(raw.get("constraint") or "").strip(),
-            status="verified" if str(raw.get("status") or "").lower() == "verified" else "unverified",
-            evidence=str(raw.get("evidence") or "").strip()[:240],
-            citation_id=str(raw.get("citation_id") or "").strip().upper(),
+            status=norm_status,
+            evidence=ev_text,
+            citation_id=cid,
         )
         if item.status == "verified":
             if not item.citation_id or item.citation_id not in valid_ids:
@@ -393,9 +410,9 @@ def submit_answer_schema_tool(
     final_answer: str,
     rationale: str,
     citation_ids: list[str],
-    constraint_checklist: list[dict[str, Any]],
+    constraint_checklist: list[ConstraintCheck],
 ) -> str:
-    """全部硬约束均已拿到真实引用实证闭合后，提交最终极简短答案与逐条约束核对表（缺链将被代码退回）。"""
+    """全部硬约束均已获真实引用实证闭合后，提交极简短答案与逐条约束核对表（每项含 constraint/status/evidence/citation_id；若不唯一，说明放 rationale）。"""
     return ""
 
 
@@ -1035,6 +1052,12 @@ def build_flow_runtime(
                                     "accepted": False,
                                     "reason": "证据链尚不完整，代码门禁拒绝提前交卷！请针对下列缺口核验相关猜测或派 verifier 独立核验。",
                                     "issues": issues,
+                                    "format_example": {
+                                        "constraint": "<原样硬约束>",
+                                        "status": "verified",
+                                        "evidence": "<原文依据>",
+                                        "citation_id": "C1",
+                                    },
                                 },
                                 ensure_ascii=False,
                             ),

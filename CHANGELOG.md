@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.8 (2026-12-27) — 修复 `submit_answer` 契约与假打回 + 收窄 `open_issues` 与短答案收敛
+
+- **强类型交卷表头 + 门禁别名兼容**（`graph.py`）：`submit_answer_schema_tool` 的 `constraint_checklist` 改为 `list[ConstraintCheck]`；`validate_evidence_chain` 兼容 `satisfied` / `citation_ids`（取首个已登记有效引用）/ `detail` / `note`（证据真实性门禁一分不松），并在退回消息中附 `format_example`；消除 `Q1–Q11` 与 `G1–G5` 中 `36/37` 次假拦截（零扩写 `LEAD_SYSTEM`）。
+- **收窄 `open_issues` + 去重微调**（`mentor.py`）：`RULES` 仅增 4 字改为 `open_issues 只列影响答案对错的事实缺口`（不加新记录本、不写“严禁”补丁），并轻微收紧 `_issue_key` / `_is_dup_issue` 抑制同义缺口堆积。
+- **极简短答案收敛**（`graph.py`）：`MENTOR_ALIGN_PROMPT` 与 `FINALIZE_PROMPT` 明确不唯一时 `final_answer` 仅放最可能极简主答案、说明放 `rationale`；保持 `max_searches_per_subagent=8` 作受控对照。
+
+---
+
 ## v0.8.7 (2026-12-27) — 数据集文件夹三级分层 + 支持自定义盲测集 `POST /api/eval`
 
 - **盲测抽样数据集支持**（`runner.py`、`web/server.py`、`data/blind_10_20261227.jsonl`）：`execute_run()` / `BatchManager` 支持透传 `extra` 元数据；`EvalRequest` 新增可选 `dataset`（严格校验 `[A-Za-z0-9_-]+` 防路径穿越，保留题号如 `B1..B10` 并写入 `extra.dataset`）。已从 `question (2).jsonl` 剔除与验证集重合的第 17 题（`Q11`），固定种子 `20261227` 分层抽样 `10` 道未见题（`ZH=5`：`B1–B5`，`EN=5`：`B6–B10`）。

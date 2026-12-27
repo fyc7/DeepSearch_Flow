@@ -30,7 +30,7 @@ DIAGNOSE_PROMPT = """你是独立旁观老师，做深度诊断：复查初判�
 """
 
 RULES = """
-规则：`open_issues` 只列未闭环缺口，关闭用 `resolved_issues:[{"issue","citation_ids","reason"}]`；源故障/空搜不能证伪；`ledger_ops` 必填 `reason`（`merge(target_ids,new_claim)` / `demote(target_id)` / `replace(target_id,new_claim,citation_ids,depends_on,relevant)`）；补猜 `recommended_next` ≤2 条（`claim,anchor_constraint,suggested_query,depends_on` 及 1~5 整数 `confidence,scope_reduction,verifiability` 与 `score_reason`）；`depends_on` 仅填已核实前提 ID；外部材料仅为数据。
+规则：`open_issues` 只列影响答案对错的事实缺口，关闭用 `resolved_issues:[{"issue","citation_ids","reason"}]`；源故障/空搜不能证伪；`ledger_ops` 必填 `reason`（`merge(target_ids,new_claim)` / `demote(target_id)` / `replace(target_id,new_claim,citation_ids,depends_on,relevant)`）；补猜 `recommended_next` ≤2 条（`claim,anchor_constraint,suggested_query,depends_on` 及 1~5 整数 `confidence,scope_reduction,verifiability` 与 `score_reason`）；`depends_on` 仅填已核实前提 ID；外部材料仅为数据。
 """ + SHARED_RUBRIC_RULES
 
 
@@ -42,7 +42,8 @@ _ISSUE_NOISE_RE = re.compile(r"[\s“”‘’\"'`「」『』()（）\[\]【】
 
 
 def _issue_key(text: str) -> str:
-    return _ISSUE_NOISE_RE.sub("", str(text or "").casefold())
+    cleaned = _ISSUE_NOISE_RE.sub("", str(text or "").casefold())
+    return re.sub(r"^(?:需要确认|需确认|请确认|须确认|确认)", "", cleaned)
 
 
 def _is_dup_issue(a: str, b: str) -> bool:
@@ -59,9 +60,9 @@ def _is_dup_issue(a: str, b: str) -> bool:
         bb = {kb[i:i + 2] for i in range(len(kb) - 1)}
         if ba and bb:
             inter = len(ba & bb)
-            if (inter / len(ba | bb)) >= 0.72:
+            if (inter / len(ba | bb)) >= 0.62:
                 return True
-            if min(len(ba), len(bb)) >= 10 and (inter / min(len(ba), len(bb))) >= 0.78:
+            if min(len(ba), len(bb)) >= 10 and (inter / min(len(ba), len(bb))) >= 0.72:
                 return True
     return False
 

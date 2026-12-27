@@ -928,3 +928,46 @@ async def test_subagent_content_filter_reports_explicit_error(tmp_path: Path):
     assert res.status == "error" and res.error == "CONTENT_FILTERED"
     assert "content_filter" in res.source_errors
     assert res.tokens == 150
+
+
+def test_submit_answer_schema_and_gate_alias_compat():
+    """v0.8.8: submit_answer 工具导出 ConstraintCheck 强类型字段；门禁兼容 satisfied/citation_ids/detail 别名，但仍拒收假引用。"""
+    from deepsearch_flow.graph import submit_answer_schema_tool
+    from deepsearch_flow.mentor import dedupe_issues
+
+    schema = submit_answer_schema_tool.args_schema.model_json_schema()
+    defs = schema.get("$defs") or {}
+    cc_props = (defs.get("ConstraintCheck") or {}).get("properties") or {}
+    assert {"constraint", "status", "evidence", "citation_id"} <= set(cc_props.keys())
+
+    reg = CitationRegistry()
+    reg.add(url="https://example.com/ok", title="T", quote="真实原文依据", source_agent="explorer:1", verified=True)
+    ok, issues, norm = validate_evidence_chain(
+        constraint_checklist=[
+            {"constraint": "条件A", "status": "satisfied", "detail": "依据A", "citation_ids": ["C99", "C1"]},
+            {"constraint": "条件B", "satisfied": True, "note": "依据B", "citation_ids": ["C1"]},
+        ],
+        citation_ids=["C1"],
+        citations=reg,
+        required_constraints=["条件A", "条件B"],
+    )
+    assert ok and not issues
+    assert [r["status"] for r in norm] == ["verified", "verified"]
+    assert [r["citation_id"] for r in norm] == ["C1", "C1"]
+    assert [r["evidence"] for r in norm] == ["依据A", "依据B"]
+
+    # 假引用仍必须拦截
+    ok_bad, issues_bad, _ = validate_evidence_chain(
+        constraint_checklist=[{"constraint": "条件A", "satisfied": True, "citation_ids": ["C99"]}],
+        citation_ids=["C1"],
+        citations=reg,
+        required_constraints=["条件A"],
+    )
+    assert not ok_bad and any("C99" in i for i in issues_bad)
+
+    # 同义缺口去重（如 Q8 重复语句）
+    deduped = dedupe_issues([
+        "需确认是否存在以美洲岛屿为据点、1720年代俘获贵金属船只并被处决的私掠船长",
+        "确认是否存在一位以美洲岛屿为据点、1720年代俘获满载贵金属船只并被处决的私掠船长",
+    ])
+    assert len(deduped) == 1

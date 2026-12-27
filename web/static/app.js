@@ -234,6 +234,7 @@ function runDatasetKey(r) {
 
 function datasetDisplayName(ds) {
   if (ds === "validation") return "验证集 · Q1–Q11";
+  if (/^gaia/i.test(ds)) return `GAIA 验证集 · ${ds}`;
   return `盲测抽样 · ${ds}`;
 }
 
