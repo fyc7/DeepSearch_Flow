@@ -71,8 +71,9 @@ class FlowState(TypedDict, total=False):
 
 BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把原题拆成两部分，**严禁把自己的猜测混进硬约束里**：
 
-1. `hard_constraints`：**只读铁律**，必须忠实保留原题字面表述，绝不私自窄化或替换成某个特例名词。
-2. `hypotheses`：**必须渐进式、原子化！** 严禁一次性把整条多跳链或多个约束全打包进一条猜想里。严格按下列统一标尺挑选 **最多 2 条得分最高且互不重合** 的待验猜测，默认标 `pending`：
+1. `hard_constraints`：**只读铁律**，必须忠实保留原题字面表述与**原题语言的关键实体名词**（绝不私自窄化、替换或把原题里多个不同的实体名词合并译成同一个模糊词）。
+2. `entities` & `target_ref`：若原题包含多个实体/对象，用简短槽位逐一保留原词（如 `E1`、`E2`），并在 `target_ref` 写清原题最终疑问词/代词精确回指哪一个槽位的哪项属性。
+3. `hypotheses`：**必须渐进式、原子化！** 严禁一次性把整条多跳链或多个约束全打包进一条猜想里。严格按下列统一标尺挑选 **最多 2 条得分最高且互不重合** 的待验猜测，默认标 `pending`：
 """ + SHARED_RUBRIC_RULES + """
 
 问题：{question}
@@ -81,7 +82,9 @@ BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把�
 {{
   "core_question": "一句话重述最终要找什么",
   "answer_format": "短客观答案格式要求",
-  "hard_constraints": ["忠实于原题的硬约束1", "硬约束2"],
+  "target_ref": "原题最终提问代词精确回指哪个实体槽位与属性",
+  "entities": [{{"slot": "E1", "orig": "原题中的实体原词", "role": "在题中的作用"}}],
+  "hard_constraints": ["忠实于原题并保留关键原词的硬约束1", "硬约束2"],
   "hypotheses": [
     {{"id": "H1", "claim": "高分原子方向1", "mapped_constraint": "对应硬约束", "suggested_query": "建议核验查询词", "confidence": 4, "scope_reduction": 4, "verifiability": 5, "score_reason": "简短打分依据"}},
     {{"id": "H2", "claim": "与H1正交不重合的高分原子方向2", "mapped_constraint": "对应硬约束", "suggested_query": "建议核验查询词", "confidence": 4, "scope_reduction": 4, "verifiability": 4, "score_reason": "简短打分依据"}}
@@ -127,6 +130,8 @@ MENTOR_ALIGN_PROMPT = """你是站在系统外侧的**独立终审老师**。请
 期望答案格式：{answer_format}
 只读硬约束清单：
 {constraints_json}
+原题实体槽位与回指提示（若非空，核对时须逐一区分）：
+{entities_hint}
 
 待独立核对的证据缺口：{open_issues}
 如原文可以解答缺口，在 resolved_issues 数组逐项写 {{"issue":"原缺口原文","citation_ids":["C1"],"reason":"对应原文如何解决"}}。
@@ -140,11 +145,14 @@ MENTOR_ALIGN_PROMPT = """你是站在系统外侧的**独立终审老师**。请
 可用真实引用原文（已按被引用 ID 精确全量回取）：
 {citations_text}
 
-严审 4 条（**只要发现任何一条缺口就放进 `issues` 并把 `aligned` 设为 `false`，绝不“嘴上说有问题、手下给通过”！**）：
+严审 5 条（**只要发现任何一条缺口就放进 `issues` 并把 `aligned` 设为 `false`，绝不“嘴上说有问题、手下给通过”！**）：
 1. **指代消解复述（必填 `target_entity`）**：先明确写出原题最后一句里的疑问词/代词（如“该/这/that/it”）究竟回指前文哪一个具体实体（若原题出现多个同类或相近实体，须逐一区分，严禁混为一谈）！
 2. **答问类型与目标对齐**：最终答案是否严格对应 `target_entity`？若答成背景事实、过程年份、错位实体或错误类别，必须判 `aligned: false`。
 3. **伪确认与实体错位抽查**：有没有某条标 `verified` 的结论，实际上引用原文并没直接推出它（例如偷换主语、只证了一半、算错年代差）？
-4. **否定/排除条件检查**：若原题包含“不与/排除/非/除……外”等限定，提交证据是否真实核查了排除条件，而不是把“没提到”当成“不存在”？
+4. **否定/排除条件检查（区分两类）**：
+   - **明确排他条件**（如“排除某项/非某类”）：必须有直接反证或核查过的完整列表，绝不能把“没提到”当成“不存在”；
+   - **“尚无已知证据”型条件**：不强求不存在的显式否定原句；须核查是否已围绕“候选 + 属性”执行了足够的定向反查与有效来源覆盖——若确实未见阳性报道，可标注“经定向检索未见阳性证据”并诚实说明覆盖边界。
+5. **主干桥接 vs 旁支约束区分**：若某条 `unverified` 约束是连接原题前提与 `target_entity` 的**必经桥接环节**，严禁轻描淡写为“不影响最终答案”，必须列入 `issues` 并判 `aligned: false`；只有不影响 `target_entity` 唯一性的独立旁支约束缺口，才可在说明其为旁支未闭环后诚实标 `unverified`（严禁编造证据）。
 
 严格只输出 JSON（不要 markdown 代码块）：
 {{"target_entity": "原题最终提问代词精确回指的实体说明", "aligned": true, "reason": "简短结论（≤120字）", "issues": [], "resolved_issues": [], "guidance": ""}}"""
@@ -530,11 +538,18 @@ def build_flow_runtime(
     ) -> tuple[bool, list[str], str, str, list[dict]]:
         tm = time.perf_counter()
         cit_text = _build_referenced_citations_text(citations, norm_checks, hypotheses=hypotheses, extra_cids=extra_cids)
+        entities_hint = ""
+        if brief_dict.get("target_ref") or brief_dict.get("entities"):
+            entities_hint = json.dumps(
+                {"target_ref": brief_dict.get("target_ref") or "", "entities": brief_dict.get("entities") or []},
+                ensure_ascii=False,
+            )
         prompt = MENTOR_ALIGN_PROMPT.format(
             open_issues=json.dumps(open_issues or [], ensure_ascii=False),
             question=question,
             answer_format=brief_dict.get("answer_format") or "短客观答案",
             constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2),
+            entities_hint=entities_hint or "（未单列，请直接对照原题）",
             final_answer=final_answer,
             rationale=rationale,
             checklist_json=json.dumps(norm_checks, ensure_ascii=False, indent=2),
@@ -677,9 +692,23 @@ def build_flow_runtime(
                 )
             )
 
+        raw_entities = parsed.get("entities") or []
+        norm_entities: list[dict[str, str]] = []
+        if isinstance(raw_entities, list):
+            for ent in raw_entities[:10]:
+                if isinstance(ent, dict) and str(ent.get("orig") or "").strip():
+                    norm_entities.append(
+                        {
+                            "slot": str(ent.get("slot") or f"E{len(norm_entities) + 1}").strip()[:16],
+                            "orig": str(ent.get("orig") or "").strip()[:120],
+                            "role": str(ent.get("role") or "").strip()[:120],
+                        }
+                    )
         brief = ResearchBrief(
             core_question=str(parsed.get("core_question") or question),
             answer_format=str(parsed.get("answer_format") or "短客观答案"),
+            target_ref=str(parsed.get("target_ref") or "").strip()[:240],
+            entities=norm_entities,
             hard_constraints=[str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()],
             hypotheses=hyps,
             plan_steps=[str(x).strip() for x in (parsed.get("plan_steps") or []) if str(x).strip()],
@@ -772,6 +801,13 @@ def build_flow_runtime(
         cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'}{citation_quality_tag(c)} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
         mg = (state.get("mentor_guidance") or "").strip()
         mentor_block = f"\n\n=== 外侧老师纠偏提醒 ===\n{mg}\n请优先评估并回应上述方向建议（或用新证据说明为何坚持原方向）。" if mg else ""
+        if re.search(r"[\u4e00-\u9fff]", state["question"]):
+            mentor_block += "\n\n【语种平衡提示】：原题包含非英文表述，请避免连续多轮仅派单一外文方向探索，每轮尽量保留至少 1~2 次原题语种并行检索。"
+        if brief_dict.get("target_ref") or brief_dict.get("entities"):
+            mentor_block += "\n\n【原题实体槽位与回指提示】\n" + json.dumps(
+                {"target_ref": brief_dict.get("target_ref") or "", "entities": brief_dict.get("entities") or []},
+                ensure_ascii=False,
+            )
         last_review = previous_watch(state.get("mentor_reviews") or [])
         if last_review.get("method_advice") and not last_review.get("intervened"):
             mentor_block += "\n\n检索方法建议（不改变待验方向）\n" + last_review["method_advice"]
@@ -1258,15 +1294,23 @@ def build_flow_runtime(
         brief_dict["hypotheses"] = hypotheses
         if not done_flag:
             review_start = time.perf_counter()
+            round_queries = [
+                str((tc.get("args") or {}).get("query") or (tc.get("args") or {}).get("instruction")
+                    or (tc.get("args") or {}).get("hypothesis_id") or "")[:200]
+                for tc in tcs if tc.get("name") in ("verify_hypothesis", "task")
+            ]
+            lang_counts = {
+                "zh": sum(1 for q in round_queries if re.search(r"[\u4e00-\u9fff]", q)),
+                "en": sum(1 for q in round_queries if q and not re.search(r"[\u4e00-\u9fff]", q)),
+            }
             facts = {
                 "tool_calls": budget.tool_calls - tools_before,
                 "tools_total": budget.tool_calls, "tools_limit": cfg.guardrails.max_total_tool_calls,
                 "elapsed_ms": int((review_start - started) * 1000),
                 "new_citation_ids": [r.id for r in citations.all_records()[cits_before:]],
                 "source_errors": source_errors,
-                "queries": [str((tc.get("args") or {}).get("query") or (tc.get("args") or {}).get("instruction")
-                                or (tc.get("args") or {}).get("hypothesis_id") or "")[:200]
-                            for tc in tcs if tc.get("name") in ("verify_hypothesis", "task")],
+                "queries": round_queries,
+                "query_lang_counts": lang_counts,
                 "results": [{k: r.get(k) for k in ("status", "verdict", "citation_ids", "summary")}
                             for r in sub_results[len(state.get("subagent_results") or []):]],
             }

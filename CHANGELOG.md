@@ -14,6 +14,17 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.0 (2026-12-27) — 落地 A+B 组 6 项通用升级（实体槽位、主干/旁支、B 类否定标尺、收紧 streak、官方学术 API 与语种平衡）
+
+- **A1 · 拆题保留原语言实体槽位与回指**（`schemas.py`、`graph.py`、`subagents.py`）：`ResearchBrief` 新增 `target_ref` / `entities`（兼容旧断点）；`BRIEF_PROMPT` 禁止把原题多个不同实体词合并译成同一个模糊词，并向下游 `Lead` / 子代理 / `final_align` 透传原语言槽位。
+- **A2 · 终审区分「主干桥接 vs 旁支约束」**（`graph.py`）：`MENTOR_ALIGN_PROMPT` 升为严审 5 条，必经桥接缺失禁止轻描淡写为“不影响答案”，独立旁支缺失允许诚实标 `unverified`。
+- **A3 · 否定条件验证标尺（B 类 · 严格通用表述）**（`graph.py`、`subagents.py`）：区分“明确排他条件”（需直接反证或核查清单）与“尚无已知证据型条件”（核查“候选 + 属性”定向反查覆盖度，未见阳性报道时注明覆盖边界）。
+- **A4 · 收紧停滞计数 `streak` 清零条件**（`mentor.py`）：仍有 `open_issues` 且本轮未关闭/缩小缺口、也无新假设定论时，即使模型自评 `progress` 也保留 `streak` 不假清零。
+- **B5 · 合法免费官方学术 API 分层接入**（新增 `tools/academic.py`，接入 `tools/fetch_tool.py`、`subagents.py`）：① `AcademicApiFetcher` 仅按 URL 命中 `pubmed / doi.org / arxiv` 时优先接管（NCBI E-utilities → Europe PMC `fullTextXML`/摘要 → OpenAlex 回退 → arXiv Atom），平时零开销；② 独立按需工具 `academic_search`（Europe PMC + arXiv，不混入默认 `search_batch`）。
+- **B6 · 语种平衡配额与观测**（`graph.py`、`subagents.py`、`mentor.py`）：非英文原题在 `Lead` 与子代理注入母语并行检索提醒，并向 Mentor `facts` 注入每轮 `query_lang_counts`。
+
+---
+
 ## v0.7.12 (2026-12-27) — 解绑重排摘要截断 + `compress_document` 6000 字直通与超长分块重排
 
 - **保留原始搜索摘要供 `snippet_fallback` 使用**（`tools/rerank.py`、`subagents.py`）：重排打分 Prompt 仍只喂前 `500` 字省 Token，但 `RankedSearchResult.snippet` 不再原地截断为 `[:550]`，改由写入 `rerank` Trace 事件时单独截短展示，杜绝 `403` 降级保底只剩残缺片段。

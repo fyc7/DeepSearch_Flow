@@ -293,7 +293,18 @@ class HybridFetcher:
     async def fetch(self, url: str, query: Optional[str] = None) -> Document:
         errs: list[str] = []
         best_fallback: Optional[Document] = None
+        # 优先调用显式匹配该 URL 模式的专用抓手（如学术 API），不匹配的专用抓手零开销跳过
+        matched_special = []
+        general = []
         for f in self.fetchers:
+            matcher = getattr(f, "matches", None)
+            if callable(matcher):
+                if matcher(url):
+                    matched_special.append(f)
+            else:
+                general.append(f)
+        ordered = matched_special + general
+        for f in ordered:
             fname = getattr(f, "name", type(f).__name__)
             try:
                 doc = await f.fetch(url, query=query)
@@ -315,13 +326,16 @@ class HybridFetcher:
 
 
 def build_fetcher(cfg: RetrievalConfig) -> HybridFetcher | SimpleFetcher | JinaReaderFetcher:
+    from .academic import AcademicApiFetcher
+
     mode = cfg.fetch_mode
     if mode == "simple":
         return SimpleFetcher(cfg)
     if mode == "jina":
         return JinaReaderFetcher(cfg, engine=os.getenv("JINA_ENGINE", "direct").strip() or "direct")
+    # AcademicApiFetcher 仅在 URL 命中 pubmed / doi.org / arxiv 时接管，平时 0 开销
     # r.jina.ai 现拦截匿名请求（40103）；仅在配置了 JINA_API_KEY 时启用 Jina 回退
-    fetchers: list[object] = [SimpleFetcher(cfg)]
+    fetchers: list[object] = [AcademicApiFetcher(cfg), SimpleFetcher(cfg)]
     if (cfg.jina_api_key or "").strip():
         fetchers.append(JinaReaderFetcher(cfg, engine="direct"))
         fetchers.append(JinaReaderFetcher(cfg, engine="browser"))

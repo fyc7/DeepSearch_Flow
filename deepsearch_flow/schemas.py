@@ -114,6 +114,8 @@ class ResearchBrief(BaseModel):
     """硬约束与猜测彻底分家：hard_constraints 为只读铁律，hypotheses 默认 pending 待验。"""
     core_question: str = ""
     answer_format: str = "短客观答案"
+    target_ref: str = ""
+    entities: list[dict[str, str]] = Field(default_factory=list)
     hard_constraints: list[str] = Field(default_factory=list)
     hypotheses: list[HypothesisItem] = Field(default_factory=list)
     plan_steps: list[str] = Field(default_factory=list)

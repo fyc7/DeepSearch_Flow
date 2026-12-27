@@ -77,9 +77,10 @@ async def test_lack_of_evidence_then_repeated_no_progress_despite_new_citations(
     assert r2["open_issues"] == ["同名未核实"]
     resolved = dict(issue="同名未核实", reason="同一条原文明确列出两种名字", citation_ids=["C8"])
     _, _, r3, _ = await run(dict(OK, resolved_issues=[dict(resolved, citation_ids=["C8", "C99"])]), previous=r2)
-    assert r3["streak"] == 0 and r3["open_issues"]
+    # v0.8.0 A4: 伪引用无法关闭 open_issues 且无新定论假设时，不得将停滞计数 streak 假清零
+    assert r3["streak"] == 2 and r3["open_issues"]
     _, _, r4, _ = await run(dict(OK, resolved_issues=[resolved]), previous=r3)
-    assert not r4["open_issues"] and r4["resolved_issues"] == [resolved]
+    assert r4["streak"] == 0 and not r4["open_issues"] and r4["resolved_issues"] == [resolved]
 
 
 async def test_method_failure_is_not_counterevidence():
@@ -238,3 +239,22 @@ async def test_mentor_progress_guard_catches_zero_gain_round():
     )
     assert rec["cause"] == "stagnation" and rec["on_track"] == "stalled"
     assert rec["streak"] == 2 and rec["intervened"] is True
+
+
+async def test_v080_streak_hold_when_open_issues_do_not_shrink():
+    # 有新引用且模型自评 progress，但 open_issues 未关闭且无新假设定论 → streak 保留不假清零
+    prev = {"phase": "watch", "round": 1, "open_issues": ["核心缺口A"], "streak": 1}
+
+    async def ask(_prompt):
+        return {"on_track": "on_track", "cause": "progress", "reason": "仅补充了旧候选侧面细节",
+                "open_issues": ["核心缺口A", "新发现缺口B"]}
+
+    _, _, rec = await review_round(
+        ask=ask, can_diagnose=lambda: False, constraints=["条件"], question="问题",
+        summary="", previous_items=[fact(1)], hypotheses=[fact(1)],
+        rejected_clues=[], citations=registry(), history=[], reviews=[prev],
+        facts=dict(new_citation_ids=["C8"], source_errors=[], tool_calls=4, query_lang_counts={"zh": 1, "en": 3}),
+        round_no=2, prev_streak=1,
+    )
+    assert rec["streak"] == 1 and len(rec["open_issues"]) == 2
+    assert rec["facts"]["query_lang_counts"] == {"zh": 1, "en": 3}

@@ -23,7 +23,7 @@ SHARED_RUBRIC_RULES = """统一选猜与方向决策标尺（Shared Rubric · �
 MENTOR_WATCH_PROMPT = """你是独立旁观老师，每轮轻量审查（不替 Lead 重做计划）。
 看原题、上轮遗留问题、本轮实际搜索与新增原文：先分清「真进展」与「假进展」——
 - **真进展（`progress`）**：核心未闭环缺口（`open_issues`）真正缩小/关闭，或新原文锁定/排除了关键候选。
-- **假进展（`stagnation` / `missing_evidence`）**：重复确认已 `verified` 的背景约束、仅新增引用数量但未碰触关键缺口、或未获正文的空搜（“未搜到 ≠ 有效消元”）。
+- **假进展（`stagnation` / `missing_evidence`）**：重复确认已 `verified` 的背景约束、仅新增引用数量但未碰触关键缺口、或未获正文的空搜（“未搜到 ≠ 有效消元”）。若 `open_issues` 未实质减少/关闭且无新假设定论，勿标 `progress` 清零停滞计数（可参考 `facts.query_lang_counts` 提醒非英文原题的语种失衡）。
 顺手核对现有 `verified` 账本：错/矛盾/缺撑的用 `demote` 下架或 `replace` 修正；同实体高度重复的用 `merge` 合并。
 只输出 JSON。on_track 取 on_track / ready_to_finish / stalled / drifting；
 cause 取 progress / missing_evidence / method_failure / stagnation / fact_conflict / entity_mismatch；
@@ -241,7 +241,21 @@ async def review_round(
     applied.extend(proposals)
 
     stalled = cause in delayed | urgent or status in ("drifting", "stalled")
-    streak = prev_streak if not light else (prev_streak + 1 if stalled else 0)
+    made_real_progress = (
+        not prior_issues
+        or bool(closed)
+        or len(issues) < len(prior_issues)
+        or bool(facts.get("newly_settled_ids"))
+    )
+    if not light:
+        streak = prev_streak
+    elif stalled:
+        streak = prev_streak + 1
+    elif made_real_progress:
+        streak = 0
+    else:
+        # 仍有未决缺口且未缩小/关闭、也无新假设定论：保留停滞计数，不假清零
+        streak = prev_streak
     intervene = cause in urgent or (stalled and streak >= 2)
     reason = clean(deep.get("reason")) or clean(light.get("reason")) or "未获得有效审查结果"
     guidance = clean(deep.get("guidance")) or clean(light.get("guidance"))

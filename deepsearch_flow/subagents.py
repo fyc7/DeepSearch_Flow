@@ -21,6 +21,7 @@ from .events import TraceEmitter
 from .middlewares import BudgetGuard, repair_dangling_tool_calls, strip_task_tool
 from .schemas import CitationRecord, HypothesisItem, ResearchBrief, SearchBatch, SubagentResult
 from .skills import SkillRegistry
+from .tools.academic import search_academic
 from .tools.citations import CitationRegistry
 from .tools.compress import compress_document
 from .tools.fetch_tool import HybridFetcher, JinaReaderFetcher, SimpleFetcher
@@ -38,7 +39,8 @@ EXPLORER_SYSTEM = """你是 DeepSearch_Flow 的 **explorer（宽搜与盲区探�
 4. 检查搜索回执里的 `source_errors` 和 `empty_reason`：若是源报错，换词重试，绝不误判为“不存在”。
 5. 若网页实证了某实体的其他正式名/别名，必须完整记入最终 JSON 的 `aliases` 中。
 6. 发现多个合理候选时全部列出，交给下游 `verifier` 独立核验。
-7. 遇阻时可调用 `load_skill("deep_search")` 展开完整策略。
+7. **工具路由**：平时默认用 `web_search`；仅当任务明确涉及学术论文、实验文献、预印本或需要文献摘要/DOI 时，才按需调用 `academic_search`（不混用默认搜索配额）。
+8. 遇阻时可调用 `load_skill("deep_search")` 展开完整策略。
 
 完成搜查后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
 {{"summary": "简洁实证结论（附 [C#] 引用）", "candidates": ["候选1", "候选2"], "aliases": {{"候选1": ["别名A", "英文名"]}}, "citation_ids": ["C1", "C2"]}}"""
@@ -48,12 +50,15 @@ VERIFIER_SYSTEM = """你是 DeepSearch_Flow 的 **verifier（独立核验子代�
 
 核心原则（始终忠实原题硬约束）：
 1. **逐条对照原题硬约束核验**：缺直接原文证据只能判 `insufficient`，不得因“未见反证”判 `supported`。
-2. **严格区分“没找到”与“确凿冲突”**：只有拿到原文直接反驳（主体/归属/定义/名称明确矛盾，且附有效 `[C#]`）才允许判 `rejected` 并填 `conflict_confirmed: true` 和 `rejected_pattern`。
+2. **严格区分两类否定条件与“确凿冲突”**：
+   - 只有拿到原文直接反驳（主体/归属/定义/名称明确矛盾，且附有效 `[C#]`）才允许判 `rejected` 并填 `conflict_confirmed: true` 和 `rejected_pattern`；
+   - 若约束属于“尚无已知证据”型陈述（不强求不存在的显式否定原句），请做定向反查并写清已查查询词与有效来源数——确无阳性报道时说明“经定向检索未见阳性证据”并诚实标注覆盖边界（不冒充绝对证伪）。
 3. **防同名不同义污染**：核对领域、主体、年代是否与题意一致。
 4. 若候选属性高度吻合但字面名称对不上，先做一次反向检索核实是否存在别名或正式对应关系。
 5. 若证据不足（`insufficient`），请在 `rewrite_queries` 中给出 1～2 条放宽范围或补别名的改写/扩展查询。
 6. **部分证实拆分落袋**：如果一条复合猜测里**一部分已被原文 `[C#]` 直接证实，另一部分尚未证实**，请把已证实原子事实填入 `confirmed_subclaim`，未证实的剩余部分填入 `remaining_subclaim`（系统会自动把已证实部分落袋为 `verified`，把未证实部分拆为 `deferred` 暂放待唤起，绝不白搜！）。
-7. 必要时调用 `load_skill("verify_entity")` 展开完整核验守则。
+7. **工具路由**：平时默认用 `web_search`；仅在核验学术论文、文献摘要/DOI 或预印本时按需调用 `academic_search`。
+8. 必要时调用 `load_skill("verify_entity")` 展开完整核验守则。
 
 完成核验后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
 {{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "逐条硬约束核验依据（注明 [C#]）", "candidates": ["通过则填候选名，否则空数组"], "aliases": {{"实体": ["实证别名"]}}, "citation_ids": ["C1"], "rewrite_queries": ["改写查询1"]}}"""
@@ -102,20 +107,27 @@ async def execute_search_pipeline(
     seen_urls: set[str],
     source_errors_acc: dict[str, str],
     dead_urls: Optional[set[tuple[str, str]]] = None,
+    batch_override: Optional[SearchBatch] = None,
+    source_tag: str = "",
 ) -> tuple[str, list[str], dict[str, list[str]]]:
     """原子检索流水线：多源搜索(快照+报错透传) → 快模型重排 → 并发抓取 → 压缩提别名与引文 → 登记引用。"""
     t0 = time.perf_counter()
     span_id = f"{parent_span_id}_q_{budget.tool_calls}"
-    batch: SearchBatch = await searcher.search_batch(query, workspace=workspace, use_cache=True)
+    batch: SearchBatch = (
+        batch_override
+        if batch_override is not None
+        else await searcher.search_batch(query, workspace=workspace, use_cache=True)
+    )
     for k, v in batch.source_errors.items():
         source_errors_acc[f"{query[:32]}::{k}"] = v
 
+    prefix = f"[{source_tag}] " if source_tag else ""
     emitter.emit(
         "search_batch",
         span_id=f"{span_id}_search",
         parent_id=parent_span_id,
         agent=agent_label,
-        title=f"搜索: {query}" + (" [缓存]" if batch.from_cache else ""),
+        title=f"{prefix}搜索: {query}" + (" [缓存]" if batch.from_cache else ""),
         status="warn" if batch.source_errors else ("ok" if batch.results else "empty"),
         elapsed_ms=batch.elapsed_ms,
         data={
@@ -125,6 +137,7 @@ async def execute_search_pipeline(
             "source_errors": batch.source_errors,
             "empty_reason": batch.empty_reason,
             "from_cache": batch.from_cache,
+            "academic_only": source_tag == "学术",
         },
     )
 
@@ -468,6 +481,51 @@ async def run_subagent(
                     dst.append(v)
         return text
 
+    @tool("academic_search")
+    async def academic_search_tool(query: str, objective: str = "") -> str:
+        """仅在需要学术论文、实验文献、DOI 或预印本时按需调用（检索 Europe PMC + arXiv 官方免费接口）。"""
+        nonlocal local_tool_calls
+        ok, reason = budget.check()
+        if not ok:
+            return json.dumps({"error": f"budget_exhausted:{reason}"}, ensure_ascii=False)
+        budget.consume_tools(1)
+        local_tool_calls += 1
+        acad_batch = await search_academic(
+            query,
+            max_results=cfg.retrieval.per_source_results,
+            timeout_s=min(15.0, cfg.retrieval.search_timeout_s),
+        )
+        text, cids, als = await execute_search_pipeline(
+            query=query,
+            objective=objective or instruction,
+            question=question,
+            agent_label=agent_label,
+            parent_span_id=span_id,
+            cfg=cfg,
+            searcher=searcher,
+            fetcher=fetcher,
+            flash_llm=flash_llm,
+            citations=citations,
+            workspace=workspace,
+            emitter=emitter,
+            token_sink=_local_sink,
+            budget=budget,
+            seen_urls=seen_urls,
+            source_errors_acc=source_errors_acc,
+            dead_urls=dead_urls,
+            batch_override=acad_batch,
+            source_tag="学术",
+        )
+        for cid in cids:
+            if cid not in cids_seen:
+                cids_seen.append(cid)
+        for k, vals in als.items():
+            dst = aliases_seen.setdefault(k, [])
+            for v in vals:
+                if v not in dst:
+                    dst.append(v)
+        return text
+
     @tool("load_skill")
     def load_skill_tool(name: str) -> str:
         """按需展开 SKILL.md 策略正文（可选：deep_search / verify_entity）。"""
@@ -483,7 +541,7 @@ async def run_subagent(
         )
         return content or f"未找到技能：{name}"
 
-    worker_tools = strip_task_tool([web_search_tool, load_skill_tool])
+    worker_tools = strip_task_tool([web_search_tool, academic_search_tool, load_skill_tool])
     llm_with_tools = flash_llm.bind_tools(worker_tools)
     tool_map = {t.name: t for t in worker_tools}
 
@@ -500,6 +558,13 @@ async def run_subagent(
         f"硬约束（只读铁律）：{'；'.join(brief.hard_constraints) or '详见原题'}",
         f"当前子任务：{instruction}",
     ]
+    if brief.target_ref or brief.entities:
+        context_lines.append(
+            "原题实体槽位与回指："
+            + json.dumps({"target_ref": brief.target_ref, "entities": brief.entities}, ensure_ascii=False)
+        )
+    if re.search(r"[\u4e00-\u9fff]", question):
+        context_lines.append("【语种平衡提示】：原题包含非英文表述，请勿仅用单一外文连续检索，保留原题语种的并行查询。")
     if verified_hyps:
         context_lines.append("已核实事实（可放心引用）：\n" + "\n".join(verified_hyps))
     if avoid_scope:
@@ -739,7 +804,7 @@ HYPOTHESIS_VERIFY_PROMPT = """你是严谨且高效的轻量猜测核验员。�
 判定规则（“没找到支持证据” ≠ “找到确凿反证”）：
 - `verified`：原文直接证实了该猜测（必须填真实有效的 citation_ids）。
 - `discarded`：**只有原文确凿反驳**时才允许判 discarded（须同时设 `conflict_confirmed: true`、填真实反证 `citation_ids` 与简短 `rejected_pattern`）。仅“某小范围内没找到”绝不准判 discarded！
-- `insufficient`：未证实也无确凿反证（含源报错/超时/仅查到部分）。若复合句中**已有一部分被 `[C#]` 直接证实**，把已证实部分填进 `confirmed_subclaim`、未证实部分填进 `remaining_subclaim`；同时在 `rewrite_queries` 里给 1～2 条改写/扩展查询。
+- `insufficient`：未证实也无确凿反证（含源报错/超时/仅查到部分；若猜测属于“尚无已知证据”型陈述，请在 `summary` 如实记录本次定向反查的查询词与有效来源数，注明“经定向检索未见阳性证据”及覆盖边界）。若复合句中**已有一部分被 `[C#]` 直接证实**，把已证实部分填进 `confirmed_subclaim`、未证实部分填进 `remaining_subclaim`；同时在 `rewrite_queries` 里给 1～2 条改写/扩展查询。
 
 严格只输出 JSON（不要 markdown 代码块）：
 {{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "简洁中文依据（≤120字）", "citation_ids": ["C1"], "rewrite_queries": ["改写查询1"]}}"""

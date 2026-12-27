@@ -288,11 +288,16 @@ async def test_cached_ssl_context_and_hybrid_fetcher_skips_anon_jina():
     ctx2 = get_cached_ssl_context()
     assert ctx1 is ctx2
 
-    # 2) 无 JINA_API_KEY 时跳过匿名 r.jina.ai 回退（避免白撞 40103）
+    # 2) 无 JINA_API_KEY 时跳过匿名 r.jina.ai 回退（避免白撞 40103）；v0.8.0 默认包含按 URL 接管的 academic_api
     f_no_key = build_fetcher(RetrievalConfig(fetch_mode="hybrid", jina_api_key=""))
-    assert isinstance(f_no_key, HybridFetcher) and len(f_no_key.fetchers) == 1
+    assert isinstance(f_no_key, HybridFetcher) and [f.name for f in f_no_key.fetchers] == ["academic_api", "simple"]
     f_with_key = build_fetcher(RetrievalConfig(fetch_mode="hybrid", jina_api_key="jina-demo"))
-    assert isinstance(f_with_key, HybridFetcher) and len(f_with_key.fetchers) == 3
+    assert isinstance(f_with_key, HybridFetcher) and [f.name for f in f_with_key.fetchers] == [
+        "academic_api",
+        "simple",
+        "jina_direct",
+        "jina_browser",
+    ]
 
     # 3) HybridFetcher 保留全部底层报错，不被后者覆盖
     class _FailFetcher:
