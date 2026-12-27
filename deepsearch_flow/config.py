@@ -202,21 +202,43 @@ def build_chat_llm(spec: ModelSpec):
 
 
 def extract_token_usage(response) -> dict[str, int]:
-    """兼容 LangChain / OpenAI 多种响应结构，提取真实 token 用量。"""
+    """兼容 LangChain / OpenAI / DeepSeek 多种响应结构，提取真实 token 与缓存命中用量。"""
     usage = getattr(response, "usage_metadata", None)
+    meta = getattr(response, "response_metadata", None) or {}
+    tu = meta.get("token_usage") or meta.get("usage") or {}
+    cache_read = 0
+    if isinstance(usage, dict):
+        details = usage.get("input_token_details") or {}
+        if isinstance(details, dict):
+            cache_read = int(details.get("cache_read") or details.get("cached_tokens") or 0)
+    if not cache_read and isinstance(tu, dict):
+        ptd = tu.get("prompt_tokens_details") or {}
+        cache_read = int(
+            tu.get("prompt_cache_hit_tokens")
+            or (ptd.get("cached_tokens") if isinstance(ptd, dict) else 0)
+            or 0
+        )
     if isinstance(usage, dict):
         inp = int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
         out = int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
         tot = int(usage.get("total_tokens") or (inp + out))
-        return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
-    meta = getattr(response, "response_metadata", None) or {}
-    tu = meta.get("token_usage") or meta.get("usage") or {}
+        return {
+            "input_tokens": inp,
+            "output_tokens": out,
+            "total_tokens": tot,
+            "cache_read_tokens": max(0, min(cache_read, inp)),
+        }
     if isinstance(tu, dict):
         inp = int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
         out = int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
         tot = int(tu.get("total_tokens") or (inp + out))
-        return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
-    return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        return {
+            "input_tokens": inp,
+            "output_tokens": out,
+            "total_tokens": tot,
+            "cache_read_tokens": max(0, min(cache_read, inp)),
+        }
+    return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cache_read_tokens": 0}
 
 
 class ContentFilterError(RuntimeError):

@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.11 (2026-12-27) — 5 层主流指标体系 + `cache_read_tokens` + 右侧 Trace UI 仪表盘替换
+
+- **精确缓存计价字段**（`config.py`、`schemas.py`）：`extract_token_usage` 与 `TokenTotals` 新增 `cache_read_tokens`（兼容 `input_token_details.cache_read` 与 `prompt_cache_hit_tokens`）。
+- **共用指标模块与离线报表**（`deepsearch_flow/metrics.py`、`scripts/eval_report.py`）：支持 5 层主流指标（`EM`、`RAGAS Context Recall` / `Context Precision (AP)` / `F1`、`RAGAS Faithfulness`、`Correct Stopping Behavior` / `Utility & Compactness`、`延迟` / `成本`）数据集均值汇总；Judge 输出逐条布尔数组由 Python 精确计数并缓存至 `workspace/eval_metrics.json`。
+- **Trace 工作台右侧面板升级**（`web/server.py`、`web/static/app.js`、`web/static/styles.css`）：`GET /api/runs/{run_id}` 返回 `metrics`，新增 `POST /api/runs/{run_id}/eval-metrics`；选中 `run_end` 时以 5 层可视化指标卡片、诊断分析及逐条缺失/越界明细替换原巨幅 JSON（原始 JSON 收纳至默认折叠 `<details>`）。
+
+---
+
 ## v0.8.10 (2026-12-27) — 纯底层提效瘦身（零改 Prompt）：Run 级网页缓存 + 空壳直降级/跳过 + 查询查重与回执瘦身
 
 - **① Run 级 `url_cache`**（`graph.py`、`subagents.py`）：单题专属内存字典（代码托管、仅允许低质→高质升级）。已抓全文 0ms 复用（换目标可重新提取），已撞付费墙/失败页跳过重复 HTTP 与重复 Flash 压缩（仅当摘要显著更长才重抓）。

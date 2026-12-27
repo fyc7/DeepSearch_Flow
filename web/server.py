@@ -17,10 +17,11 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from deepsearch_flow.config import PROJECT_ROOT, load_config
+from deepsearch_flow.config import PROJECT_ROOT, build_chat_llm, load_config
 from deepsearch_flow.evaluator import load_old_baseline_summary
 from deepsearch_flow.events import load_trace_events
 from deepsearch_flow.events import TraceEmitter, utc_now_iso
+from deepsearch_flow.metrics import extract_run_metrics, run_and_cache_judge
 from deepsearch_flow.runner import BatchManager, infer_run_version, load_questions, load_version_lineage, resolve_app_version
 from deepsearch_flow.workspace import RunWorkspace
 
@@ -200,7 +201,21 @@ async def api_run_detail(run_id: str):
         "checkpoints": ws.list_checkpoints(),
         "uploads": ws.list_uploads(),
         "subagents": subagents,
+        "metrics": extract_run_metrics(ws.root),
     }
+
+
+@app.post("/api/runs/{run_id}/eval-metrics")
+async def api_run_eval_metrics(run_id: str):
+    ws = RunWorkspace(cfg.runs_dir, run_id)
+    if ws.load_meta() is None:
+        raise HTTPException(status_code=404, detail="run not found")
+    runtime_cfg = load_config(require_api_key=False)
+    if not runtime_cfg.flash_model.api_key:
+        raise HTTPException(status_code=400, detail="缺少 DASHSCOPE_API_KEY，无法运行 RAGAS 核查")
+    llm = build_chat_llm(runtime_cfg.flash_model)
+    metrics = await run_and_cache_judge(ws.root, llm)
+    return {"metrics": metrics}
 
 
 @app.get("/api/runs/{run_id}/stream")

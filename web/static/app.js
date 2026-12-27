@@ -1165,20 +1165,24 @@ function renderInspector() {
 
   const sel = d.events.find((e) => e.seq === state.selectedSeq) || d.events[d.events.length - 1];
   if (sel) {
-    $("inspector-detail").innerHTML = `
-      <div class="sec-title">选中节点</div>
-      <div class="card">
-        <div class="kv-grid">
-          <div class="kv-k">类型</div><div class="kv-v">${esc(sel.type)}</div>
-          <div class="kv-k">Agent</div><div class="kv-v">${esc(sel.agent)}</div>
-          <div class="kv-k">状态</div><div>${statusBadge(sel.status)}</div>
-          <div class="kv-k">耗时</div><div class="kv-v">${fmtMs(sel.elapsed_ms)}</div>
-          <div class="kv-k">时间</div><div class="kv-v">${esc(sel.ts)}</div>
+    if (sel.type === "run_end" && d.metrics && Object.keys(d.metrics).length) {
+      renderRunEndMetricsInspector($("inspector-detail"), sel, d);
+    } else {
+      $("inspector-detail").innerHTML = `
+        <div class="sec-title">选中节点</div>
+        <div class="card">
+          <div class="kv-grid">
+            <div class="kv-k">类型</div><div class="kv-v">${esc(sel.type)}</div>
+            <div class="kv-k">Agent</div><div class="kv-v">${esc(sel.agent)}</div>
+            <div class="kv-k">状态</div><div>${statusBadge(sel.status)}</div>
+            <div class="kv-k">耗时</div><div class="kv-v">${fmtMs(sel.elapsed_ms)}</div>
+            <div class="kv-k">时间</div><div class="kv-v">${esc(sel.ts)}</div>
+          </div>
         </div>
-      </div>
-      <div class="sec-title">结构化载荷</div>
-      <pre class="json-box">${esc(JSON.stringify(sel.data, null, 2))}</pre>
-    `;
+        <div class="sec-title">结构化载荷</div>
+        <pre class="json-box">${esc(JSON.stringify(sel.data, null, 2))}</pre>
+      `;
+    }
   }
 
   const rerankEvents = d.events.filter((e) => e.type === "rerank");
@@ -1269,6 +1273,165 @@ function renderInspector() {
       }
     });
   });
+}
+
+function pctTxt(v) {
+  return v === null || v === undefined ? "—" : `${(Number(v) * 100).toFixed(1)}%`;
+}
+
+function numTxt(v, digits = 3) {
+  return v === null || v === undefined ? "—" : Number(v).toFixed(digits);
+}
+
+function renderBarRow(label, valueTxt, ratio, cls = "") {
+  const w = Math.max(0, Math.min(100, (Number(ratio) || 0) * 100)).toFixed(0);
+  return `
+    <div class="m-bar-row">
+      <div class="m-bar-head"><span>${esc(label)}</span><strong>${esc(valueTxt)}</strong></div>
+      <div class="m-bar-bg"><div class="m-bar-fill ${cls}" style="width:${w}%"></div></div>
+    </div>
+  `;
+}
+
+function renderRunEndMetricsInspector(el, sel, detail) {
+  const m = detail.metrics || {};
+  const rd = m.rc_detail || null;
+  const fd = m.faith_detail || null;
+  const cost = m.cost || {};
+  const emBadge = m.em === true ? `<span class="badge b-ok">EM ✓</span>`
+    : m.sem === true ? `<span class="badge b-warn">语义 ✓</span>`
+    : m.abstained ? `<span class="badge b-warn">留空拒答</span>`
+    : m.em === false ? `<span class="badge b-err">EM ✗</span>`
+    : `<span class="badge b-muted">无真值</span>`;
+
+  const stopBadge = m.overshoot ? `<span class="badge b-warn">过冲未停</span>`
+    : (m.status === "completed" && m.em === true) ? `<span class="badge b-ok">答对即停</span>`
+    : (m.status === "budget_exhausted" && m.abstained) ? `<span class="badge b-warn">熔断留空</span>`
+    : m.status === "budget_exhausted" ? `<span class="badge b-warn">预算耗尽</span>`
+    : statusBadge(m.status);
+
+  const costTxt = cost.exact
+    ? `¥${Number(cost.rmb || 0).toFixed(3)}（闲时实测 · 缓存 ${pctTxt(cost.cache_hit_rate)}）`
+    : `¥${Number(cost.rmb_low || 0).toFixed(3)}~${Number(cost.rmb_high || 0).toFixed(3)}（闲时估算）`;
+
+  const rcReqs = (rd && Array.isArray(rd.requirements) ? rd.requirements : []);
+  const rcReqsHtml = rcReqs.length
+    ? `<div class="m-detail-list">${rcReqs.map((it) => `
+        <div class="m-detail-item ${it.supported ? "ok" : "err"}">
+          <span class="m-ico">${it.supported ? "✓" : "✗"}</span>
+          <div><div>${esc(it.req)}</div>${it.reason ? `<div class="m-sub-reason">${esc(it.reason)}</div>` : ""}</div>
+        </div>`).join("")}</div>`
+    : "";
+
+  const faithClaims = (fd && Array.isArray(fd.claims) ? fd.claims : []);
+  const faithUnsup = faithClaims.filter((c) => !c.supported);
+  const faithHtml = faithClaims.length
+    ? `<div class="m-detail-list">${(faithUnsup.length ? faithUnsup : faithClaims.slice(0, 4)).map((it) => `
+        <div class="m-detail-item ${it.supported ? "ok" : "err"}">
+          <span class="m-ico">${it.supported ? "✓" : "✗"}</span>
+          <div><div>${esc(it.claim)}</div>${it.reason ? `<div class="m-sub-reason">${esc(it.reason)}</div>` : ""}</div>
+        </div>`).join("")}</div>`
+    : "";
+
+  const analysis = Array.isArray(m.analysis) ? m.analysis : [];
+  const analysisHtml = analysis.length
+    ? `<div class="card m-card">
+        <div class="m-card-head"><strong>客观诊断分析</strong></div>
+        <div class="m-analysis-list">${analysis.map((n) => `
+          <div class="m-analysis-item ${esc(n.level || "muted")}">• ${esc(n.text)}</div>`).join("")}
+        </div>
+      </div>`
+    : "";
+
+  const judgeBtnLabel = (rd || fd) ? "重新运行 RAGAS 核查" : "运行 RAGAS 核查";
+
+  el.innerHTML = `
+    <div class="sec-title">选中节点</div>
+    <div class="card">
+      <div class="kv-grid">
+        <div class="kv-k">类型</div><div class="kv-v">${esc(sel.type)}</div>
+        <div class="kv-k">状态</div><div>${statusBadge(sel.status)} ${emBadge}</div>
+        <div class="kv-k">耗时 / 时间</div><div class="kv-v">${fmtMs(sel.elapsed_ms)} · ${esc(fmtShortTime(sel.ts))}</div>
+      </div>
+    </div>
+
+    <div class="m-toolbar">
+      <span class="sec-title" style="margin:0;">5 层主流指标与分析</span>
+      <button type="button" class="btn btn-ghost m-judge-btn" id="btn-run-ragas">${esc(judgeBtnLabel)}</button>
+    </div>
+
+    ${analysisHtml}
+
+    <div class="card m-card">
+      <div class="m-card-head"><strong>1. 终局结果 · EM</strong>${emBadge}</div>
+      <div class="kv-grid">
+        <div class="kv-k">模型答案</div><div class="kv-v">${esc(m.final_answer || "（留空）")}</div>
+        <div class="kv-k">参考答案</div><div class="kv-v">${esc(m.ground_truth || "—")}</div>
+        <div class="kv-k">语义 / 引用</div><div class="kv-v">${m.sem === true ? "语义 ✓" : (m.sem === false ? "语义 ✗" : "—")} · ${m.citation_ok ? "citation_ok ✓" : "待核"}</div>
+      </div>
+    </div>
+
+    <div class="card m-card">
+      <div class="m-card-head"><strong>2. 检索质量 · RC / CP / F1</strong></div>
+      ${rd && m.rc_llm !== null
+        ? renderBarRow(`Context Recall (RAGAS ${rd.supported}/${rd.total})`, numTxt(m.rc_llm), m.rc_llm, m.rc_llm >= 1 ? "ok" : (m.rc_llm >= 0.5 ? "warn" : "err"))
+        : renderBarRow("Context Recall (待 Judge)", `字符串代理 ${m.rc_str === 1 ? "1 (可能虚高)" : "0"}`, m.rc_str || 0, "warn")}
+      ${renderBarRow(`Context Precision (AP · ${m.fc_rel || 0}/${m.fc_tot || 0})`, `${numTxt(m.cp_ap)} · 命中 ${pctTxt(m.cp_rate)}`, m.cp_ap, m.cp_ap >= 0.8 ? "ok" : (m.cp_ap >= 0.5 ? "warn" : "err"))}
+      ${m.f1 !== null ? `<div class="m-note">单题参考 F1：<strong>${numTxt(m.f1)}</strong>（跨题数据集均值更具统计意义）${rd?.truncated ? " · ⚠ 证据超窗已截断" : ""}</div>` : ""}
+      ${rcReqsHtml}
+    </div>
+
+    <div class="card m-card">
+      <div class="m-card-head"><strong>3. 忠实度 · Faithfulness</strong>${fd ? `<span class="badge ${m.faith >= 0.85 ? "b-ok" : "b-warn"}">${fd.supported}/${fd.total}</span>` : `<span class="badge b-muted">待核查</span>`}</div>
+      ${fd && m.faith !== null
+        ? renderBarRow("原子陈述被引用支撑比例", numTxt(m.faith), m.faith, m.faith >= 0.85 ? "ok" : (m.faith >= 0.6 ? "warn" : "err"))
+        : `<div class="m-note">点击上方「运行 RAGAS 核查」，按原子陈述逐条核对引用支撑（结果会缓存在本地）。</div>`}
+      ${faithHtml ? `<div class="m-note" style="margin-top:6px;">${faithUnsup.length ? `未获引用充分支撑的陈述（${faithUnsup.length} 条）：` : "抽查陈述明细："}</div>${faithHtml}` : ""}
+    </div>
+
+    <div class="card m-card">
+      <div class="m-card-head"><strong>4. 轨迹 · Stopping & Compactness</strong>${stopBadge}</div>
+      <div class="kv-grid">
+        <div class="kv-k">首次命中→停</div><div class="kv-v">${m.first_hit_round ? `R${m.first_hit_round} (fc#${m.first_fc_hit})` : "未命中"} → R${m.lead_steps || 0}</div>
+        <div class="kv-k">工具 / 子代理</div><div class="kv-v">${m.total_tool_calls || 0} 次 · ${m.sub_cnt || 0} 个隔间（${pctTxt(m.sub_tok_pct)} tok）</div>
+        <div class="kv-k">缓存 / 证据量</div><div class="kv-v">url_cache ${m.cache_hits || 0} 次 · ${Number(m.ctx_chars || 0).toLocaleString()} 字</div>
+      </div>
+    </div>
+
+    <div class="card m-card">
+      <div class="m-card-head"><strong>5. 效率 · 延迟与成本</strong></div>
+      <div class="kv-grid">
+        <div class="kv-k">延迟</div><div class="kv-v">${Number(m.elapsed_s || 0).toFixed(1)}s</div>
+        <div class="kv-k">Token</div><div class="kv-v">${Number(m.total_tokens || 0).toLocaleString()}（in ${Number(m.input_tokens || 0).toLocaleString()} / out ${Number(m.output_tokens || 0).toLocaleString()}）</div>
+        <div class="kv-k">估算/实测成本</div><div class="kv-v">${esc(costTxt)}</div>
+      </div>
+      <div class="m-note">按 DeepSeek Flash 闲时单价（未命中 ¥1/M、命中 ¥0.02/M、输出 ¥4/M）；工作日高峰 ×2。</div>
+    </div>
+
+    <details class="m-raw-details">
+      <summary>查看原始 run_end JSON 载荷</summary>
+      <pre class="json-box" style="margin-top:8px;">${esc(JSON.stringify(sel.data, null, 2))}</pre>
+    </details>
+  `;
+
+  const btn = $("btn-run-ragas");
+  if (btn) {
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      btn.textContent = "核查中…";
+      try {
+        const res = await fetchJSON(`/api/runs/${encodeURIComponent(detail.meta.run_id)}/eval-metrics`, { method: "POST" });
+        if (state.detail && state.detail.meta.run_id === detail.meta.run_id) {
+          state.detail.metrics = res.metrics;
+          renderInspector();
+        }
+      } catch (err) {
+        alert(`RAGAS 核查失败：${err.message}`);
+        btn.disabled = false;
+        btn.textContent = judgeBtnLabel;
+      }
+    });
+  }
 }
 
 function readRunLimits() {

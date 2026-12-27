@@ -204,3 +204,76 @@ def test_lineage_endpoint_and_resume_edges(tmp_path: Path, monkeypatch):
         assert ver in n_map
         assert any("\u4e00" <= ch <= "\u9fff" for ch in n_map[ver]["title"]), f"{ver} title not Chinese: {n_map[ver]['title']}"
         assert len(n_map[ver]["details"]) >= 1, f"{ver} missing details"
+
+
+def test_run_detail_includes_metrics_and_caches_ragas_eval(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    import json as _json
+    from deepsearch_flow.schemas import CitationRecord, TokenTotals
+
+    tmp_cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="offline", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="offline", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    monkeypatch.setattr(srv, "cfg", tmp_cfg)
+    monkeypatch.setattr(srv.manager, "cfg", tmp_cfg)
+    monkeypatch.setattr(srv, "load_config", lambda **kwargs: tmp_cfg)
+
+    ws = RunWorkspace(tmp_cfg.runs_dir, "m_r1")
+    ws.save_outputs(
+        summary=RunSummary(
+            run_id="m_r1",
+            question="Who wrote X?",
+            question_id="G1",
+            ground_truth="Alice",
+            status="completed",
+            final_answer="Alice",
+            rationale="Alice wrote X.",
+            citation_ids=["C1"],
+            exact_match=True,
+            citation_ok=True,
+            lead_steps=2,
+            total_tool_calls=5,
+            tokens=TokenTotals(input_tokens=1000, output_tokens=200, total_tokens=1200, cache_read_tokens=400),
+            elapsed_ms=12300,
+        ),
+        citations=[CitationRecord(id="C1", url="https://example.com", title="T", quote="Alice wrote X.", source_agent="exp")],
+    )
+    em = TraceEmitter(ws.trace_path, "m_r1")
+    em.emit("lead_turn", agent="lead", title="R1", status="ok", data={"round": 1})
+    em.emit("fetch_compress", agent="exp:r1", title="fc", status="ok", data={"url": "https://example.com", "relevant": True, "bullets": ["Alice wrote X."], "quotes": []})
+    em.emit("run_end", agent="system", title="end", status="ok", data={"run_id": "m_r1"})
+
+    class _FakeLLM:
+        async def ainvoke(self, msgs):
+            txt = msgs[0].content
+            if "Context Recall" in txt:
+                body = _json.dumps({"requirements": [{"req": "Author of X", "supported": True, "reason": "ok"}]})
+            else:
+                body = _json.dumps({"claims": [{"claim": "Alice wrote X", "supported": True, "reason": "ok"}]})
+            return SimpleNamespace(content=body, usage_metadata={"input_tokens": 50, "output_tokens": 20, "total_tokens": 70}, response_metadata={})
+
+    monkeypatch.setattr(srv, "build_chat_llm", lambda spec: _FakeLLM())
+
+    client = TestClient(srv.app)
+    r1 = client.get("/api/runs/m_r1")
+    assert r1.status_code == 200
+    m1 = r1.json()["metrics"]
+    assert m1["cost"]["exact"] is True
+    assert m1["rc_llm"] is None
+    assert m1["cp_ap"] == 1.0
+
+    r2 = client.post("/api/runs/m_r1/eval-metrics")
+    assert r2.status_code == 200
+    m2 = r2.json()["metrics"]
+    assert m2["rc_llm"] == 1.0
+    assert m2["faith"] == 1.0
+    assert (ws.workspace_dir / "eval_metrics.json").exists()
+
+    # Re-fetch confirms cached judge results persist automatically
+    r3 = client.get("/api/runs/m_r1")
+    assert r3.json()["metrics"]["faith"] == 1.0
+    assert any("Faithfulness" in x["text"] for x in r3.json()["metrics"]["analysis"])

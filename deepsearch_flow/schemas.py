@@ -146,11 +146,13 @@ class TokenTotals(BaseModel):
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+    cache_read_tokens: int = 0
 
     def add(self, usage: dict[str, int]) -> None:
         self.input_tokens += int(usage.get("input_tokens") or 0)
         self.output_tokens += int(usage.get("output_tokens") or 0)
         self.total_tokens += int(usage.get("total_tokens") or 0)
+        self.cache_read_tokens += int(usage.get("cache_read_tokens") or 0)
 
 
 class RunSummary(BaseModel):
