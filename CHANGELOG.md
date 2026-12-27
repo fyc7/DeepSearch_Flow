@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.6 (2026-12-27) — 左侧运行列表按自然题号排序 + 自动删除中断记录
+
+- **左侧自然题号排序**（`web/static/app.js`）：版本组内改为按 `Q1 → Q2 → … → Q10 → Q11` 升序排列（非 `Q#` 排后），同题号按时间倒序。
+- **自动删除中断记录**（`web/server.py`）：服务启动时自动删除 `interrupted` 与孤儿 `running` 目录（兼容 Windows 只读 `uploads/question.txt`），跳过被 `parent_run_id` 引用的血缘父节点，保留用户手动 `stopped`。
+
+---
+
 ## v0.8.5 (2026-12-27) — 显式检测 `content_filter` + `task(verifier)` 部分落口自动拆分对齐
 
 - **显式 `finish_reason == "content_filter"` 检测**（`config.py`、`graph.py`、`subagents.py`、`runner.py`、`evaluator.py`）：新增 `ContentFilterError` 与 `is_content_filtered()`，不做任何审核绕过。`brief_plan` / `lead_agent` / `finalize` 命中时立即以 `status="failed"`、`failure_category="content_filter"` 诚实落盘并记录真实 Token（杜绝 HTTP 200 空返回假标 `completed` 或盲目重试）；`_ask_mentor` 抛异常阻止伪放行；`run_subagent` 返回 `status="error"` / `error="CONTENT_FILTERED"`；`verify_hypothesis_item` 标记 `source_errors["content_filter"]`。

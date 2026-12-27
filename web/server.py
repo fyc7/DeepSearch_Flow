@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
+import shutil
+import stat
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
@@ -27,26 +30,50 @@ cfg = load_config(require_api_key=False)
 manager = BatchManager(cfg)
 
 
+def _rmtree_force(path: Path) -> None:
+    """Windows 下删除含只读上传文件（uploads/question.txt）的运行目录。"""
+    def _on_exc(func, target, _exc):
+        os.chmod(target, stat.S_IWRITE)
+        func(target)
+
+    shutil.rmtree(path, onexc=_on_exc)
+
+
 def mark_stale_running_runs(runs_dir: Path, active_run_id: str = "") -> int:
-    """服务启动时将遗留为 running 但进程已不存在的旧记录标记为 interrupted（保留全部事件与断点）。"""
+    """服务启动时自动删除已中断（interrupted）或进程已退出的遗留 running 目录；若被子运行引用为 parent_run_id 则保留并标 interrupted。"""
     if not runs_dir.exists():
         return 0
-    changed = 0
+    parent_ids: set[str] = set()
+    entries: list[tuple[Path, object]] = []
     for p in sorted(runs_dir.iterdir()):
-        if not p.is_dir() or p.name == active_run_id:
+        if not p.is_dir():
             continue
         ws = RunWorkspace(runs_dir, p.name)
         meta = ws.load_meta()
-        if meta is None or meta.status != "running":
+        if meta is None:
             continue
-        updated = meta.model_copy(
-            update={
-                "status": "interrupted",
-                "error": meta.error or "服务重启或进程退出，运行已中断",
-                "finished_at": meta.finished_at or utc_now_iso(),
-            }
-        )
-        ws.save_meta(updated)
+        entries.append((p, meta))
+        if meta.parent_run_id:
+            parent_ids.add(meta.parent_run_id)
+    changed = 0
+    for p, meta in entries:
+        if p.name == active_run_id or meta.status not in ("running", "interrupted"):
+            continue
+        if p.name in parent_ids:
+            if meta.status == "running":
+                ws = RunWorkspace(runs_dir, p.name)
+                ws.save_meta(
+                    meta.model_copy(
+                        update={
+                            "status": "interrupted",
+                            "error": meta.error or "服务重启或进程退出，运行已中断（被子运行引用，保留断点）",
+                            "finished_at": meta.finished_at or utc_now_iso(),
+                        }
+                    )
+                )
+                changed += 1
+            continue
+        _rmtree_force(p)
         changed += 1
     return changed
 

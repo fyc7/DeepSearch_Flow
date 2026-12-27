@@ -95,18 +95,29 @@ def test_selected_eval_queues_only_requested_questions_once(monkeypatch):
 def test_mark_stale_running_runs(tmp_path: Path):
     runs_dir = tmp_path / "runs"
     ws_stale = RunWorkspace(runs_dir, "stale_r1")
+    ws_stale.write_upload_readonly("question.txt", "q1")
     ws_stale.save_meta(RunSummary(run_id="stale_r1", question="q1", status="running"))
+    ws_int = RunWorkspace(runs_dir, "int_r1b")
+    ws_int.save_meta(RunSummary(run_id="int_r1b", question="q1b", status="interrupted"))
+    ws_parent = RunWorkspace(runs_dir, "parent_stale")
+    ws_parent.save_meta(RunSummary(run_id="parent_stale", question="qp", status="running"))
+    ws_child = RunWorkspace(runs_dir, "child_r")
+    ws_child.save_meta(RunSummary(run_id="child_r", question="qc", status="completed", parent_run_id="parent_stale"))
     ws_active = RunWorkspace(runs_dir, "active_r2")
     ws_active.save_meta(RunSummary(run_id="active_r2", question="q2", status="running"))
     ws_done = RunWorkspace(runs_dir, "done_r3")
     ws_done.save_meta(RunSummary(run_id="done_r3", question="q3", status="completed"))
+    ws_stop = RunWorkspace(runs_dir, "stop_r4")
+    ws_stop.save_meta(RunSummary(run_id="stop_r4", question="q4", status="stopped"))
 
     changed = srv.mark_stale_running_runs(runs_dir, active_run_id="active_r2")
-    assert changed == 1
-    assert ws_stale.load_meta().status == "interrupted"
-    assert "中断" in ws_stale.load_meta().error
+    assert changed == 3
+    assert not ws_stale.root.exists()
+    assert not ws_int.root.exists()
+    assert ws_parent.root.exists() and ws_parent.load_meta().status == "interrupted"
     assert ws_active.load_meta().status == "running"
     assert ws_done.load_meta().status == "completed"
+    assert ws_stop.load_meta().status == "stopped"
 
 
 def test_version_grouping_inference_and_overview(tmp_path: Path, monkeypatch):

@@ -202,6 +202,25 @@ function renderRunCardHtml(r) {
   `;
 }
 
+function runQuestionSortKey(qid) {
+  const raw = String(qid || "").trim();
+  const m = raw.match(/^Q(\d+)$/i);
+  if (m) return [0, parseInt(m[1], 10), ""];
+  if (raw) return [1, 0, raw.toLowerCase()];
+  return [2, 0, ""];
+}
+
+function cmpRunByQidThenTime(a, b) {
+  const ka = runQuestionSortKey(a.question_id);
+  const kb = runQuestionSortKey(b.question_id);
+  if (ka[0] !== kb[0]) return ka[0] - kb[0];
+  if (ka[1] !== kb[1]) return ka[1] - kb[1];
+  if (ka[2] !== kb[2]) return ka[2].localeCompare(kb[2]);
+  const ta = String(a.created_at || a.run_id || "");
+  const tb = String(b.created_at || b.run_id || "");
+  return tb.localeCompare(ta);
+}
+
 function renderLeftRuns() {
   const el = $("left-runs-view");
   const runs = state.overview?.runs || [];
@@ -253,7 +272,7 @@ function renderLeftRuns() {
       const innerHtml = famOpen
         ? `<div class="fam-body">${vers
             .map((ver) => {
-              const items = verMap.get(ver) || [];
+              const items = [...(verMap.get(ver) || [])].sort(cmpRunByQidThenTime);
               const verOpen = state.expandedVersions.has(ver);
               const isLatestVer = ver === latestVer;
               const verRunning = items.some((r) => r.status === "running");
