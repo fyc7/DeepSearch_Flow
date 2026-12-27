@@ -410,7 +410,10 @@ async def run_subagent(
     local_tokens = 0
     local_tool_calls = 0
     executed_queries: list[str] = []
-    search_cap = max(1, int(cfg.guardrails.max_searches_per_subagent))
+    if agent_type == "explorer":
+        search_cap = max(1, min(int(cfg.guardrails.max_searches_per_explorer), int(cfg.guardrails.max_searches_per_subagent)))
+    else:
+        search_cap = max(1, int(cfg.guardrails.max_searches_per_subagent))
     seen_urls: set[str] = set()
     cids_seen: list[str] = []
     aliases_seen: dict[str, list[str]] = {}

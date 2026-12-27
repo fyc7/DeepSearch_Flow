@@ -221,7 +221,7 @@ async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path
     cfg = FlowConfig(
         lead_model=ModelSpec(model="fake-lead", api_key="k", base_url="http://x"),
         flash_model=ModelSpec(model="fake-flash", api_key="k", base_url="http://x"),
-        guardrails=GuardrailConfig(max_subagent_concurrency=3, subagent_timeout_s=0.4, max_total_steps=12),
+        guardrails=GuardrailConfig(max_subagent_concurrency=3, max_explorers_per_round=3, subagent_timeout_s=0.4, max_total_steps=12),
         retrieval=RetrievalConfig(rerank_topk=2),
         runs_dir=tmp_path / "runs",
         skills_dir=Path(__file__).resolve().parents[1] / "skills",
@@ -713,7 +713,7 @@ async def test_mentor_unresolved_issue_survives_rounds_and_blocks_invalid_final_
     cfg = FlowConfig(
         lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
         flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
-        guardrails=GuardrailConfig(max_subagent_concurrency=3, subagent_timeout_s=0.4, max_total_steps=12),
+        guardrails=GuardrailConfig(max_subagent_concurrency=3, max_explorers_per_round=3, subagent_timeout_s=0.4, max_total_steps=12),
         runs_dir=tmp_path / "runs", skills_dir=Path(__file__).resolve().parents[1] / "skills",
         data_dir=Path(__file__).resolve().parents[1] / "data",
     )
@@ -971,3 +971,57 @@ def test_submit_answer_schema_and_gate_alias_compat():
         "确认是否存在一位以美洲岛屿为据点、1720年代俘获满载贵金属船只并被处决的私掠船长",
     ])
     assert len(deduped) == 1
+
+
+def test_v089_explorer_limit_and_superseded_by_issues():
+    """v0.8.9 选项A: 单轮默认限 1 个 explorer（保留 verifier）；open_issues 支持 superseded_by 且不可凭空消掉缺口。"""
+    from deepsearch_flow.mentor import update_issues
+    from deepsearch_flow.middlewares import enforce_subagent_limit
+
+    lim = enforce_subagent_limit(
+        [
+            {"id": "e1", "name": "task", "args": {"agent_type": "explorer", "instruction": "a"}},
+            {"id": "e2", "name": "task", "args": {"agent_type": "explorer", "instruction": "b"}},
+            {"id": "v1", "name": "task", "args": {"agent_type": "verifier", "instruction": "c"}},
+        ],
+        max_concurrency=3,
+        max_explorers=1,
+    )
+    assert [tc["id"] for tc in lim.kept_task_calls] == ["e1", "v1"]
+    assert [tc["id"] for tc in lim.dropped_task_calls] == ["e2"]
+
+    reg = CitationRegistry()
+    # 合法 superseded_by（新表述在 open_issues 中）→ 替换旧表述且保留替换项
+    rem, closed = update_issues(
+        ["某学者在 2007 年之前是否还有更早的发表记录尚未证实"],
+        {
+            "open_issues": ["某学者在 2001 年之前是否还有更早的发表记录尚未证实"],
+            "resolved_issues": [
+                {
+                    "issue": "某学者在 2007 年之前是否还有更早的发表记录尚未证实",
+                    "superseded_by": "某学者在 2001 年之前是否还有更早的发表记录尚未证实",
+                    "reason": "已推进到 2001 年论文，旧年份措辞过期",
+                }
+            ],
+        },
+        reg,
+    )
+    assert len(closed) == 1 and closed[0]["superseded_by"].startswith("某学者在 2001")
+    assert rem == ["某学者在 2001 年之前是否还有更早的发表记录尚未证实"]
+
+    # 企图用不存在于 open_issues/active 的 superseded_by 凭空删除 → 拦截！
+    rem2, closed2 = update_issues(
+        ["某学者在 2007 年之前是否还有更早的发表记录尚未证实"],
+        {
+            "open_issues": [],
+            "resolved_issues": [
+                {
+                    "issue": "某学者在 2007 年之前是否还有更早的发表记录尚未证实",
+                    "superseded_by": "凭空捏造不存在的替换项",
+                    "reason": "想偷删",
+                }
+            ],
+        },
+        reg,
+    )
+    assert not closed2 and rem2 == ["某学者在 2007 年之前是否还有更早的发表记录尚未证实"]

@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.9 (2026-12-27) — 选项 A：分角色限流 + `open_issues` `superseded_by` 取代 + 收敛期点杀指引
+
+- **分角色搜索与并发限流（零加预算）**（`config.py`、`middlewares.py`、`subagents.py`、`graph.py`）：`explorer` 默认单次上限 **`5`**（`MAX_SEARCHES_PER_EXPLORER`，受 `max_searches_per_subagent` 约束），`verifier` 保持 **`8`**；单轮默认最多派 **`1` 个 `explorer`**（`MAX_EXPLORERS_PER_ROUND`），避免并发 `2×explorer×8=18t` 一回合吞光预算；`LEAD_SYSTEM` 极简补写“探索期宽搜、强候选收敛期优先 `verifier` 点杀”。
+- **过期缺口平滑取代（不新增记录本）**（`mentor.py`、`graph.py`）：`resolved_issues` 支持 `"superseded_by"`（仅当替换项确在 `open_issues`/`active` 中时生效，防偷删；历史原文保留在 `mentor_reviews`），且纯措辞取代不误清零 `streak`。
+
+---
+
 ## v0.8.8 (2026-12-27) — 修复 `submit_answer` 契约与假打回 + 收窄 `open_issues` 与短答案收敛
 
 - **强类型交卷表头 + 门禁别名兼容**（`graph.py`）：`submit_answer_schema_tool` 的 `constraint_checklist` 改为 `list[ConstraintCheck]`；`validate_evidence_chain` 兼容 `satisfied` / `citation_ids`（取首个已登记有效引用）/ `detail` / `note`（证据真实性门禁一分不松），并在退回消息中附 `format_example`；消除 `Q1–Q11` 与 `G1–G5` 中 `36/37` 次假拦截（零扩写 `LEAD_SYSTEM`）。

@@ -90,7 +90,7 @@ BRIEF_PROMPT = """请把原题拆成只读硬约束、实体槽位与最多 2 �
 
 LEAD_SYSTEM = """你是研究总控 `Lead`，目标是凭可核验原文证据链给出唯一短客观答案。
 1. **前提纪律**：仅 `verified` 且 `needs_relevance_check=false` 的项可作前提（`depends_on` 只填直接依赖）；冲突以最新账本为准。
-2. **2+1 节拍**：每轮优先核验 ≤2 条高分/待重试正交猜测（`verify_hypothesis`，不占子代理配额），并派 1 个 `explorer` 独立探索盲区；`add_hypothesis` 一次仅加 1 个原子事实（按 1~5 三维打分）。
+2. **2+1 节拍**：每轮优先核验 ≤2 条高分/待重试正交猜测（`verify_hypothesis`，不占子代理配额）；探索期派 1 个 `explorer`（限探路），强候选收敛期优先 `verifier` 点杀未闭环硬约束；`add_hypothesis` 一次仅加 1 个原子事实（按 1~5 三维打分）。
 3. **子代理（`task`，并发 ≤{max_conc}）**：`explorer` 宽搜与收集别名；`verifier` 独立核验强候选；默认 `context_mode="isolated"`，复杂时用 `"snapshot"`。
 4. **收口**：源报错/0 条须换词重试，勿重搜 `rejected_clues`；`submit_answer` 须 1:1 覆盖全部 `hard_constraints` 并附真实 `citation_id`。
 
@@ -541,11 +541,12 @@ def build_flow_runtime(
             submitted = {str(c).strip().upper() for c in extra_cids or []}
             submitted.update(str(row.get("citation_id") or "").upper() for row in norm_checks)
             remaining, resolved = update_issues(open_issues or [], obj, citations)
-            kept_resolved = [r for r in resolved if set(r["citation_ids"]) <= submitted]
-            reopened = [r["issue"] for r in resolved if set(r["citation_ids"]) - submitted]
+            kept_resolved = [r for r in resolved if r.get("superseded_by") or set(r["citation_ids"]) <= submitted]
+            reopened = [r["issue"] for r in resolved if not r.get("superseded_by") and set(r["citation_ids"]) - submitted]
+            superseded_carry = [r["superseded_by"] for r in kept_resolved if r.get("superseded_by")]
             resolved = kept_resolved
             closed = {r["issue"] for r in resolved}
-            carry = [x for x in (open_issues or []) if x not in closed] + reopened
+            carry = [x for x in (open_issues or []) if x not in closed] + reopened + superseded_carry
             m_issues = dedupe_issues(m_issues + carry, limit=8)
             aligned = obj["aligned"] and not m_issues and bool(final_answer.strip())
         except Exception as exc:
@@ -897,6 +898,7 @@ def build_flow_runtime(
         limited = enforce_subagent_limit(
             tcs,
             max_concurrency=cfg.guardrails.max_subagent_concurrency,
+            max_explorers=cfg.guardrails.max_explorers_per_round,
             allow_task_tool=True,
             emitter=emitter,
             agent="lead",

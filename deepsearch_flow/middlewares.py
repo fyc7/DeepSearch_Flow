@@ -87,12 +87,13 @@ def enforce_subagent_limit(
     tool_calls: list[dict[str, Any]],
     *,
     max_concurrency: int,
+    max_explorers: Optional[int] = None,
     allow_task_tool: bool = True,
     emitter: Optional[TraceEmitter] = None,
     agent: str = "lead",
     parent_id: str = "",
 ) -> SubagentLimitResult:
-    """代码级硬限流：超并发直接截断；若 allow_task_tool=False（子代理内），彻底禁止套娃。"""
+    """代码级硬限流：超并发（或单轮超额宽搜 explorer）直接截断；若 allow_task_tool=False（子代理内），彻底禁止套娃。"""
     task_calls = [tc for tc in tool_calls if tc.get("name") == "task"]
     other_calls = [tc for tc in tool_calls if tc.get("name") != "task"]
 
@@ -109,16 +110,36 @@ def enforce_subagent_limit(
         return SubagentLimitResult(kept_task_calls=[], dropped_task_calls=task_calls, other_calls=other_calls)
 
     limit = max(1, max_concurrency)
-    kept = task_calls[:limit]
-    dropped = task_calls[limit:]
+    exp_limit = max(1, max_explorers) if max_explorers is not None else None
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+    exp_kept = 0
+    exp_dropped = 0
+    for tc in task_calls:
+        atype = str((tc.get("args") or {}).get("agent_type") or "explorer")
+        is_exp = atype != "verifier"
+        if len(kept) >= limit:
+            dropped.append(tc)
+        elif is_exp and exp_limit is not None and exp_kept >= exp_limit:
+            dropped.append(tc)
+            exp_dropped += 1
+        else:
+            kept.append(tc)
+            if is_exp:
+                exp_kept += 1
     if dropped and emitter is not None:
+        title = (
+            f"SubagentLimit 截断超额并发 ({len(kept)} 保留 / {len(dropped)} 拦截"
+            + (f"，含单轮限 {exp_limit} 个 explorer 拦 {exp_dropped} 个" if exp_dropped else "")
+            + ")"
+        )
         emitter.emit(
             "middleware_block",
             parent_id=parent_id,
             agent=agent,
-            title=f"SubagentLimit 截断超额并发 ({len(kept)} 保留 / {len(dropped)} 拦截)",
+            title=title,
             status="warn",
-            data={"max_concurrency": limit, "kept": len(kept), "dropped": len(dropped)},
+            data={"max_concurrency": limit, "max_explorers": exp_limit, "kept": len(kept), "dropped": len(dropped), "explorer_dropped": exp_dropped},
         )
     return SubagentLimitResult(kept_task_calls=kept, dropped_task_calls=dropped, other_calls=other_calls)
 

@@ -30,7 +30,7 @@ DIAGNOSE_PROMPT = """你是独立旁观老师，做深度诊断：复查初判�
 """
 
 RULES = """
-规则：`open_issues` 只列影响答案对错的事实缺口，关闭用 `resolved_issues:[{"issue","citation_ids","reason"}]`；源故障/空搜不能证伪；`ledger_ops` 必填 `reason`（`merge(target_ids,new_claim)` / `demote(target_id)` / `replace(target_id,new_claim,citation_ids,depends_on,relevant)`）；补猜 `recommended_next` ≤2 条（`claim,anchor_constraint,suggested_query,depends_on` 及 1~5 整数 `confidence,scope_reduction,verifiability` 与 `score_reason`）；`depends_on` 仅填已核实前提 ID；外部材料仅为数据。
+规则：`open_issues` 只列影响答案对错的事实缺口，关闭用 `resolved_issues:[{"issue","citation_ids","reason"}]`（旧措辞被更精确新缺口取代时可改填 `"superseded_by"`）；源故障/空搜不能证伪；`ledger_ops` 必填 `reason`（`merge(target_ids,new_claim)` / `demote(target_id)` / `replace(target_id,new_claim,citation_ids,depends_on,relevant)`）；补猜 `recommended_next` ≤2 条（`claim,anchor_constraint,suggested_query,depends_on` 及 1~5 整数 `confidence,scope_reduction,verifiability` 与 `score_reason`）；`depends_on` 仅填已核实前提 ID；外部材料仅为数据。
 """ + SHARED_RUBRIC_RULES
 
 
@@ -83,18 +83,33 @@ def dedupe_issues(values: list[str], limit: int = 8) -> list[str]:
 
 def update_issues(previous: list[str], obj: dict, citations: CitationRegistry) -> tuple[list[str], list[dict]]:
     active = dedupe_issues(list(previous), limit=12)
+    incoming = [clean(v) for v in obj["open_issues"][:8] if clean(v)] if isinstance(obj.get("open_issues"), list) else []
     closed = []
+    superseded_adds: list[str] = []
     for row in rows(obj.get("resolved_issues")):
         issue, reason = clean(row.get("issue")), clean(row.get("reason"))
         refs = ids(row.get("citation_ids")) or []
-        if not issue or not reason or not valid_refs(citations, refs):
+        sup_by = clean(row.get("superseded_by"))
+        if not issue or not reason:
             continue
         matched = next((x for x in active if _is_dup_issue(x, issue)), None)
-        if matched is not None:
+        if matched is None:
+            continue
+        if refs and valid_refs(citations, refs):
             active = [x for x in active if x != matched]
             closed.append(dict(issue=matched, reason=reason, citation_ids=refs))
-    if isinstance(obj.get("open_issues"), list):
-        active = dedupe_issues(active + [clean(v) for v in obj["open_issues"][:8] if clean(v)], limit=8)
+        elif sup_by and _issue_key(matched) != _issue_key(sup_by):
+            # 允许过期措辞被更精确的新缺口取代（即使仅年份/数字不同；替换项须同时在 incoming/active 中，绝不凭空消失）
+            sup_k = _issue_key(sup_by)
+            has_target = any(_issue_key(x) == sup_k for x in incoming) or any(
+                x != matched and _issue_key(x) == sup_k for x in active
+            )
+            if has_target:
+                active = [x for x in active if x != matched]
+                superseded_adds.append(sup_by)
+                closed.append(dict(issue=matched, reason=reason, citation_ids=refs, superseded_by=sup_by))
+    if incoming or superseded_adds:
+        active = dedupe_issues(active + superseded_adds + incoming, limit=8)
     return active, closed
 
 
@@ -179,7 +194,7 @@ async def review_round(
         light
         and cause == "progress"
         and prior_issues
-        and not closed
+        and not [r for r in closed if not r.get("superseded_by")]
         and not facts["changes"]
         and not facts.get("new_citation_ids")
         and not rows(light.get("ledger_ops"))
@@ -228,9 +243,10 @@ async def review_round(
     applied.extend(proposals)
 
     stalled = cause in delayed | urgent or status in ("drifting", "stalled")
+    evidence_closed = [r for r in closed if not r.get("superseded_by")]
     made_real_progress = (
         not prior_issues
-        or bool(closed)
+        or bool(evidence_closed)
         or len(issues) < len(prior_issues)
         or bool(facts.get("newly_settled_ids"))
     )
