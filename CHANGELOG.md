@@ -14,6 +14,12 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.3 (2026-12-27) — 显式数值/年份间隔算式核对规则
+
+- **通用算式验算**（`mentor.py`、`graph.py`）：在 `MENTOR_WATCH_PROMPT` 与 `MENTOR_ALIGN_PROMPT` 明确要求遇数值或年份间隔约束时显式写出 `A + Δ = B` 算式核对，算式不成立直接判 `fact_conflict` / `aligned: false`（全通用、零单题暗示）。
+
+---
+
 ## v0.8.2 (2026-12-27) — 修复 `brief_plan` 静默空跑与 `replace/merge` 旧表述重复入账
 
 - **`brief_plan` 重试与保底**（`graph.py`）：若 `hard_constraints` 解析为空，自动带格式纠正提示重试 1 次；仍为空则以 `[question]` 保底并标 `warn`，杜绝 `0 条铁律 / 0 条待验猜测` 静默空跑假 `completed`（`v0.8.1` `Q11` 根因）。

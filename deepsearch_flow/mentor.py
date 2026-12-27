@@ -25,6 +25,7 @@ MENTOR_WATCH_PROMPT = """你是独立旁观老师，每轮轻量审查（不替 
 - **真进展（`progress`）**：核心未闭环缺口（`open_issues`）真正缩小/关闭，或新原文锁定/排除了关键候选。
 - **假进展（`stagnation` / `missing_evidence`）**：重复确认已 `verified` 的背景约束、仅新增引用数量但未碰触关键缺口、或未获正文的空搜（“未搜到 ≠ 有效消元”）。若 `open_issues` 未实质减少/关闭且无新假设定论，勿标 `progress` 清零停滞计数（可参考 `facts.query_lang_counts` 提醒非英文原题的语种失衡）。
 顺手核对现有 `verified` 账本：错/矛盾/缺撑的用 `demote` 下架或 `replace` 修正；同实体高度重复的用 `merge` 合并。
+遇数值或年份间隔约束时，须显式写出算式（如 `A + Δ = B`）验算候选是否吻合，算式冲突直接判 `fact_conflict`。
 只输出 JSON。on_track 取 on_track / ready_to_finish / stalled / drifting；
 cause 取 progress / missing_evidence / method_failure / stagnation / fact_conflict / entity_mismatch；
 仅需细查时置 diagnose=true。

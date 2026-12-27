@@ -31,6 +31,8 @@ def test_research_brief_entities_and_prompt_rules_are_generic():
     assert len(new.entities) == 2 and new.target_ref == "E2 的某个属性"
     assert "target_ref" in BRIEF_PROMPT and "entities" in BRIEF_PROMPT
     assert "主干桥接" in MENTOR_ALIGN_PROMPT and "尚无已知证据" in MENTOR_ALIGN_PROMPT
+    from deepsearch_flow.mentor import MENTOR_WATCH_PROMPT
+    assert "A + Δ = B" in MENTOR_ALIGN_PROMPT and "A + Δ = B" in MENTOR_WATCH_PROMPT
 
 
 async def test_academic_api_fetcher_routes_pubmed_doi_arxiv_and_openalex(monkeypatch):
