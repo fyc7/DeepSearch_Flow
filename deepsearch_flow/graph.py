@@ -28,9 +28,9 @@ from langchain_core.messages import (
 from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 
-from .config import FlowConfig, extract_token_usage
+from .config import ContentFilterError, FlowConfig, extract_token_usage, is_content_filtered
 from .events import TraceEmitter
-from .ledger import _clamp_rubric, apply_ledger_ops, dependencies, next_id, register_hypothesis, rubric_score, valid_refs
+from .ledger import _claim_key, _clamp_rubric, apply_ledger_ops, dependencies, next_id, register_hypothesis, rubric_score, valid_refs
 from .mentor import SHARED_RUBRIC_RULES, dedupe_issues, previous_watch, review_round, update_issues
 from .middlewares import (
     BudgetGuard,
@@ -570,6 +570,8 @@ def build_flow_runtime(
         resp = await asyncio.wait_for(mentor_model.ainvoke([HumanMessage(content=prompt)]),
                                       timeout=budget.remaining_seconds())
         _add_tokens(extract_token_usage(resp))
+        if is_content_filtered(resp):
+            raise ContentFilterError("模型服务端触发 content_filter（输出被清空，phase=mentor）")
         return _parse_json_dict(str(getattr(resp, "content", "") or "")) or {}
 
     def _emit_watch(rec: dict, start: float) -> None:
@@ -625,6 +627,17 @@ def build_flow_runtime(
         emitter.emit("node_start", span_id="brief_plan", agent="lead", title="拆解只读硬约束与待验猜测清单", status="running")
         resp = await lead_llm.ainvoke([HumanMessage(content=BRIEF_PROMPT.format(question=question))])
         _add_tokens(extract_token_usage(resp))
+        if is_content_filtered(resp):
+            emitter.emit(
+                "node_end",
+                span_id="brief_plan",
+                agent="lead",
+                title="拆解硬约束触发模型服务端 content_filter（输出被清空）",
+                status="error",
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                data={"phase": "brief_plan", "finish_reason": "content_filter"},
+            )
+            raise ContentFilterError("模型服务端触发 content_filter（输出被清空，phase=brief_plan）")
         raw = str(getattr(resp, "content", "") or "")
         parsed = _parse_json_dict(raw) or {}
         hard_constraints = [str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()]
@@ -638,6 +651,17 @@ def build_flow_runtime(
             )
             resp_retry = await lead_llm.ainvoke([HumanMessage(content=retry_prompt)])
             _add_tokens(extract_token_usage(resp_retry))
+            if is_content_filtered(resp_retry):
+                emitter.emit(
+                    "node_end",
+                    span_id="brief_plan",
+                    agent="lead",
+                    title="拆解硬约束重试触发模型服务端 content_filter（输出被清空）",
+                    status="error",
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    data={"phase": "brief_plan_retry", "finish_reason": "content_filter"},
+                )
+                raise ContentFilterError("模型服务端触发 content_filter（输出被清空，phase=brief_plan_retry）")
             raw_retry = str(getattr(resp_retry, "content", "") or "")
             parsed = _parse_json_dict(raw_retry) or {}
             hard_constraints = [str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()]
@@ -800,6 +824,18 @@ def build_flow_runtime(
         )
         resp = await lead_with_tools.ainvoke([sys_msg] + messages)
         _add_tokens(extract_token_usage(resp))
+        if is_content_filtered(resp):
+            emitter.emit(
+                "lead_turn",
+                span_id=span_id,
+                parent_id="lead",
+                agent="lead",
+                title=f"Lead 第 {round_no} 轮触发模型服务端 content_filter（输出被清空）",
+                status="error",
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                data={"round": round_no, "finish_reason": "content_filter", "budget": budget.snapshot()},
+            )
+            raise ContentFilterError(f"模型服务端触发 content_filter（输出被清空，phase=lead_r{round_no}）")
         messages.append(resp)
 
         tcs = getattr(resp, "tool_calls", None) or []
@@ -1143,7 +1179,7 @@ def build_flow_runtime(
                 dead_urls=dead_urls,
                 cancel_event=cancel_event,
             )
-            return ("task", tc_id, res)
+            return ("task", tc_id, res, _extra)
 
         coros = [_run_verify(tc) for tc in kept_verify_calls] + [
             _spawn_task(i, tc) for i, tc in enumerate(limited.kept_task_calls, start=1)
@@ -1219,7 +1255,7 @@ def build_flow_runtime(
                         )
                     )
                 elif kind == "task":
-                    _, tc_id, res = item
+                    _, tc_id, res, extra = item
                     metrics["subagent_runs"] += 1
                     if res.source_errors:
                         source_errors.append({"id": res.task_id, "errors": res.source_errors})
@@ -1233,6 +1269,81 @@ def build_flow_runtime(
                                 "source": res.task_id,
                             }
                         )
+                    split_meta: dict[str, str] = {}
+                    if res.agent_type == "verifier" and res.verdict == "insufficient":
+                        confirmed_sub = str((extra or {}).get("confirmed_subclaim") or "").strip()[:200]
+                        remaining_sub = str((extra or {}).get("remaining_subclaim") or "").strip()[:200]
+                        rw_qs = [str(q).strip() for q in ((extra or {}).get("rewrite_queries") or []) if str(q).strip()][:3]
+                        if confirmed_sub and remaining_sub and citations.has_valid_citations(res.citation_ids):
+                            conf_key = _claim_key(confirmed_sub)
+                            existing_conf = next(
+                                (h for h in hypotheses if _claim_key(h.get("claim", "")) == conf_key),
+                                None,
+                            )
+                            parent_hid = ""
+                            if existing_conf is not None:
+                                parent_hid = str(existing_conf.get("id") or "")
+                                if existing_conf.get("status") in ("pending", "deferred", "stale"):
+                                    existing_conf["status"] = "verified"
+                                    existing_conf["retry_priority"] = False
+                                    existing_conf["review_required"] = False
+                                    existing_conf["citation_ids"] = list(
+                                        dict.fromkeys((existing_conf.get("citation_ids") or []) + res.citation_ids)
+                                    )
+                                    existing_conf["evidence"] = f"已落口证实（{res.task_id}）：{confirmed_sub}（剩余部分已拆出暂放待唤起）"[:240]
+                                    citations.mark_verified(res.citation_ids)
+                                elif existing_conf.get("status") == "verified":
+                                    citations.mark_verified(res.citation_ids)
+                                else:
+                                    parent_hid = ""
+                            else:
+                                conf_item, _ = register_hypothesis(
+                                    items=hypotheses,
+                                    rejected=rejected_clues,
+                                    history=revision_log,
+                                    claim=confirmed_sub,
+                                    suggested_query="",
+                                    proposed_by="lead",
+                                )
+                                if conf_item is not None:
+                                    parent_hid = str(conf_item["id"])
+                                    conf_item["status"] = "verified"
+                                    conf_item["citation_ids"] = list(dict.fromkeys(res.citation_ids))
+                                    conf_item["evidence"] = f"已落口证实（{res.task_id}）：{confirmed_sub}（剩余部分已拆出暂放待唤起）"[:240]
+                                    citations.mark_verified(res.citation_ids)
+                            if parent_hid:
+                                rem_key = _claim_key(remaining_sub)
+                                existing_rem = next(
+                                    (h for h in hypotheses if _claim_key(h.get("claim", "")) == rem_key),
+                                    None,
+                                )
+                                if existing_rem is None:
+                                    rem_item, _ = register_hypothesis(
+                                        items=hypotheses,
+                                        rejected=rejected_clues,
+                                        history=revision_log,
+                                        claim=remaining_sub,
+                                        suggested_query=rw_qs[0] if rw_qs else remaining_sub,
+                                        proposed_by="lead",
+                                    )
+                                    if rem_item is not None:
+                                        rem_item["parent_id"] = parent_hid
+                                        rem_item["status"] = "deferred"
+                                        rem_item["rewrite_queries"] = rw_qs
+                                        rem_item["evidence"] = f"拆自 {parent_hid}（{res.task_id}）未证实部分，遇新线索可唤起重验"
+                                        rem_item["citation_ids"] = []
+                                        split_meta = {
+                                            "confirmed_hypothesis_id": parent_hid,
+                                            "deferred_child_id": str(rem_item["id"]),
+                                        }
+                                        emitter.emit(
+                                            "hypothesis_split",
+                                            parent_id=span_id,
+                                            agent="system",
+                                            title=f"部分落口 {parent_hid} ✓ → 剩余部分暂放为 {rem_item['id']} [deferred]",
+                                            status="muted",
+                                            data={"parent_id": parent_hid, "child": dict(rem_item), "source": res.task_id},
+                                        )
                     for k, vals in res.aliases.items():
                         dst = known_aliases.setdefault(k, [])
                         for v in vals:
@@ -1242,11 +1353,14 @@ def build_flow_runtime(
                     for eq in (res.executed_queries or []):
                         if eq:
                             real_round_queries.append(eq)
+                    task_payload = res.model_dump()
+                    if split_meta:
+                        task_payload.update(split_meta)
                     new_tool_msgs.append(
                         ToolMessage(
                             tool_call_id=tc_id,
                             name="task",
-                            content=res.model_dump_json(ensure_ascii=False),
+                            content=json.dumps(task_payload, ensure_ascii=False),
                         )
                     )
 
@@ -1394,6 +1508,17 @@ def build_flow_runtime(
         )
         resp = await lead_llm.ainvoke([HumanMessage(content=prompt)])
         _add_tokens(extract_token_usage(resp))
+        if is_content_filtered(resp):
+            emitter.emit(
+                "node_end",
+                span_id="finalize",
+                agent="lead",
+                title="终审收口触发模型服务端 content_filter（输出被清空）",
+                status="error",
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                data={"phase": "finalize", "finish_reason": "content_filter"},
+            )
+            raise ContentFilterError("模型服务端触发 content_filter（输出被清空，phase=finalize）")
         obj = _parse_json_dict(str(getattr(resp, "content", "") or "")) or {}
         ans = str(obj.get("final_answer") or "").strip()
         rat = str(obj.get("rationale") or "").strip()

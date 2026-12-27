@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.5 (2026-12-27) — 显式检测 `content_filter` + `task(verifier)` 部分落口自动拆分对齐
+
+- **显式 `finish_reason == "content_filter"` 检测**（`config.py`、`graph.py`、`subagents.py`、`runner.py`、`evaluator.py`）：新增 `ContentFilterError` 与 `is_content_filtered()`，不做任何审核绕过。`brief_plan` / `lead_agent` / `finalize` 命中时立即以 `status="failed"`、`failure_category="content_filter"` 诚实落盘并记录真实 Token（杜绝 HTTP 200 空返回假标 `completed` 或盲目重试）；`_ask_mentor` 抛异常阻止伪放行；`run_subagent` 返回 `status="error"` / `error="CONTENT_FILTERED"`；`verify_hypothesis_item` 标记 `source_errors["content_filter"]`。
+- **`task(agent_type="verifier")` 部分落口自动拆分对齐**（`graph.py`）：保留 `run_subagent` 返回的 `extra_meta`；当 `verifier` 子代理判 `insufficient` 且同时给出 `confirmed_subclaim`、`remaining_subclaim` 与有效 `[C#]` 时，复用既有去重逻辑将已证实半句升级/登记为 `verified`，未证实半句拆为 `deferred` 子项并触发 `hypothesis_split` 事件（与 `verify_hypothesis` 行为一致）。
+
+---
+
 ## v0.8.4 (2026-12-27) — 全量 Prompt 与 Skills 7 批体系化瘦身（统一 `VERIFY_CORE_RULES` + 命名对齐）
 
 - **全量瘦身与去重**（`graph.py`、`mentor.py`、`subagents.py`、`tools/rerank.py`、`skills/*/SKILL.md`）：逐批经用户审阅完成 `MENTOR_ALIGN_PROMPT`、`VERIFIER_SYSTEM`+`HYPOTHESIS_VERIFY_PROMPT`（新增共用常量 `VERIFY_CORE_RULES`）、`SHARED_RUBRIC_RULES`+`BRIEF_PROMPT`、`LEAD_SYSTEM`、`MENTOR_WATCH_PROMPT`+`DIAGNOSE_PROMPT`+`RULES`、两份 `SKILL.md`、`EXPLORER_SYSTEM`+`FINALIZE_PROMPT`+`RERANK_PROMPT` 共 7 组精简重构；统一状态命名 `supported/rejected/insufficient`，修正 `VERIFIER_SYSTEM`/`EXPLORER_SYSTEM` 冗余双大括号，补充 `RULES` 整数类型提示与 `deep_search` 同义词扩展指引。

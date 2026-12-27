@@ -213,3 +213,15 @@ def extract_token_usage(response) -> dict[str, int]:
         tot = int(tu.get("total_tokens") or (inp + out))
         return {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
     return {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+
+class ContentFilterError(RuntimeError):
+    """模型服务端返回 finish_reason=content_filter（输出被清空）。"""
+
+
+def is_content_filtered(response) -> bool:
+    """显式检测服务端 finish_reason == 'content_filter'，不做任何绕过。"""
+    meta = getattr(response, "response_metadata", None) or {}
+    if not isinstance(meta, dict):
+        return False
+    return str(meta.get("finish_reason") or "").strip().lower() == "content_filter"

@@ -731,3 +731,200 @@ async def test_mentor_unresolved_issue_survives_rounds_and_blocks_invalid_final_
     assert final[0]["issues"] == ["终审未完成"] and "先核对同名" in final[1]["issues"]
     assert final[2]["resolved_issues"][0]["citation_ids"] == ["C1"]
     assert all("先核对同名" in p and "本轮未提及旧问题" not in p for p in mentor.finals)
+
+
+async def test_content_filter_fails_honestly_without_fake_completed(tmp_path: Path):
+    """v0.8.5: 服务端返回 finish_reason=content_filter 时不得静默假标 completed，也不得盲目重试。"""
+    class _FilteredBriefLead:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            return AIMessage(
+                content="",
+                response_metadata={"finish_reason": "content_filter"},
+                usage_metadata={"input_tokens": 120, "output_tokens": 1297, "total_tokens": 1417},
+            )
+
+    class _FilteredLeadR1:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(
+                    content='{"core_question":"测试","answer_format":"短词","hard_constraints":["约束A"],"hypotheses":[]}'
+                )
+            return AIMessage(
+                content="",
+                response_metadata={"finish_reason": "content_filter"},
+                usage_metadata={"input_tokens": 80, "output_tokens": 500, "total_tokens": 580},
+            )
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        guardrails=GuardrailConfig(max_total_steps=6, max_total_tool_calls=10),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    searcher = MultiSourceSearcher([_FakeSearcher([])])
+
+    brief_lead = _FilteredBriefLead()
+    s1 = await execute_run(
+        cfg=cfg, question="测试过滤题目", question_id="QF1", ground_truth="", run_id="cf_brief",
+        lead_llm=brief_lead, flash_llm=_FakeFlash(), mentor_llm=_FakeMentorOk(),
+        searcher=searcher, fetcher=_FakeFetcher(),
+    )
+    assert brief_lead.calls == 1
+    assert s1.status == "failed" and s1.failure_category == "content_filter"
+    assert "content_filter" in s1.error and s1.tokens.output_tokens == 1297
+    evs1 = load_trace_events(RunWorkspace(cfg.runs_dir, "cf_brief").trace_path)
+    assert any(e["type"] == "node_end" and e["status"] == "error" and e["data"].get("finish_reason") == "content_filter" for e in evs1)
+
+    r1_lead = _FilteredLeadR1()
+    s2 = await execute_run(
+        cfg=cfg, question="测试过滤题目2", question_id="QF2", ground_truth="", run_id="cf_lead",
+        lead_llm=r1_lead, flash_llm=_FakeFlash(), mentor_llm=_FakeMentorOk(),
+        searcher=searcher, fetcher=_FakeFetcher(),
+    )
+    assert s2.status == "failed" and s2.failure_category == "content_filter"
+    assert s2.lead_steps == 1 and s2.tokens.output_tokens == 500
+    evs2 = load_trace_events(RunWorkspace(cfg.runs_dir, "cf_lead").trace_path)
+    assert any(e["type"] == "lead_turn" and e["status"] == "error" and e["data"].get("finish_reason") == "content_filter" for e in evs2)
+
+
+async def test_task_verifier_partial_claim_splits_into_verified_and_deferred(tmp_path: Path):
+    """v0.8.5: task(agent_type='verifier') 返回 insufficient + 双子句 + 有效 [C#] 时自动拆分 verified + deferred。"""
+    class _SplitLead:
+        def __init__(self):
+            self.calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            self.calls += 1
+            if self.calls == 1:
+                return AIMessage(
+                    content=(
+                        '{"core_question":"测试拆分","answer_format":"短词","hard_constraints":["约束甲","约束乙"],'
+                        '"hypotheses":[{"id":"H1","claim":"前半段已证实事实","mapped_constraint":"约束甲","suggested_query":"alpha fact"}]}'
+                    )
+                )
+            if self.calls == 2:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "tk_ver",
+                            "name": "task",
+                            "args": {
+                                "agent_type": "verifier",
+                                "instruction": "独立核验复合猜测",
+                                "context_mode": "isolated",
+                            },
+                        }
+                    ],
+                )
+            return AIMessage(content="", tool_calls=[])
+
+    class _PartialSplitFlash:
+        def __init__(self):
+            self.sub_calls = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            txt = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            if "搜索结果重排过滤器" in txt:
+                return AIMessage(content='[{"index":1,"page_type":"article","coverage":"both","score":8,"reason":"ok"}]')
+            if "严谨的事实提取专家" in txt:
+                return AIMessage(content='{"bullets":["前半段已证实事实"],"aliases":[],"quotes":["alpha fact confirmed"],"relevant":true}')
+            if "独立核验子代理" in txt:
+                self.sub_calls += 1
+                if self.sub_calls == 1:
+                    return AIMessage(
+                        content="",
+                        tool_calls=[{"id": "ws1", "name": "web_search", "args": {"query": "alpha beta", "objective": "查证复合猜测"}}],
+                    )
+                return AIMessage(
+                    content=(
+                        '{"verdict":"insufficient","conflict_confirmed":false,'
+                        '"confirmed_subclaim":"前半段已证实事实",'
+                        '"remaining_subclaim":"后半段待唤起事实",'
+                        '"summary":"前半段已证实 [C1]，后半段暂缺证据",'
+                        '"candidates":[],"aliases":{},"citation_ids":["C1"],'
+                        '"rewrite_queries":["后半段 别名 检索"]}'
+                    )
+                )
+            return AIMessage(content='{"final_answer":"","rationale":"收口","citation_ids":[],"constraint_checklist":[]}')
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        guardrails=GuardrailConfig(max_total_steps=6, max_total_tool_calls=12),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+        data_dir=Path(__file__).resolve().parents[1] / "data",
+    )
+    searcher = MultiSourceSearcher([_FakeSearcher([SearchResult(title="Doc", url="https://example.com/p", snippet="alpha fact confirmed", source="fake")])])
+    summary = await execute_run(
+        cfg=cfg, question="测试拆分问题", question_id="QSPLIT", ground_truth="", run_id="task_split",
+        lead_llm=_SplitLead(), flash_llm=_PartialSplitFlash(), mentor_llm=_FakeMentorOk(),
+        searcher=searcher, fetcher=_FakeFetcher(),
+    )
+    by_claim = {h["claim"]: h for h in summary.hypotheses}
+    assert "前半段已证实事实" in by_claim and by_claim["前半段已证实事实"]["status"] == "verified"
+    assert by_claim["前半段已证实事实"]["id"] == "H1"  # 复用既有 pending H1，不制造重复条目
+    assert "后半段待唤起事实" in by_claim
+    child = by_claim["后半段待唤起事实"]
+    assert child["status"] == "deferred" and child["parent_id"] == "H1"
+    assert child["rewrite_queries"] == ["后半段 别名 检索"] and child["citation_ids"] == []
+    evs = load_trace_events(RunWorkspace(cfg.runs_dir, "task_split").trace_path)
+    assert any(e["type"] == "hypothesis_split" and e["data"].get("parent_id") == "H1" for e in evs)
+
+
+async def test_subagent_content_filter_reports_explicit_error(tmp_path: Path):
+    """v0.8.5: 子代理触发 content_filter 时返回 status='error', error='CONTENT_FILTERED'。"""
+    from deepsearch_flow.subagents import run_subagent
+
+    class _FilteredSubFlash:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            return AIMessage(
+                content="",
+                response_metadata={"finish_reason": "content_filter"},
+                usage_metadata={"input_tokens": 50, "output_tokens": 100, "total_tokens": 150},
+            )
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+    )
+    ws = RunWorkspace(cfg.runs_dir, "sub_cf")
+    em = TraceEmitter(ws.trace_path, "sub_cf")
+    res, _ = await run_subagent(
+        task_id="t1", agent_type="verifier", instruction="核验某事", context_mode="isolated", focus_entity="",
+        question="测试题", brief=ResearchBrief(hard_constraints=["约束A"]), snapshot_summary="",
+        known_aliases={}, cfg=cfg, flash_llm=_FilteredSubFlash(), searcher=MultiSourceSearcher([_FakeSearcher([])]),
+        fetcher=_FakeFetcher(), skills=SkillRegistry(cfg.skills_dir), citations=CitationRegistry(),
+        workspace=ws, emitter=em, budget=BudgetGuard(cfg.guardrails), token_sink=lambda _: None,
+    )
+    assert res.status == "error" and res.error == "CONTENT_FILTERED"
+    assert "content_filter" in res.source_errors
+    assert res.tokens == 150

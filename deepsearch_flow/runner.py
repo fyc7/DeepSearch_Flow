@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .config import FlowConfig, PROJECT_ROOT, build_chat_llm
+from .config import ContentFilterError, FlowConfig, PROJECT_ROOT, build_chat_llm
 from .evaluator import classify_failure, judge_semantic_match, load_validation_set, normalized_answer_match, quasi_exact_match
 from .events import TraceEmitter, utc_now_iso
 from .graph import build_flow_runtime, restore_state_from_checkpoint
@@ -477,6 +477,12 @@ async def execute_run(
     resume_node = "brief_plan"
     initial_state: dict[str, Any] = {"question": question}
     initial_hyp_checks = 0
+    metrics: dict[str, int] = {
+        "dangling_repairs": 0,
+        "source_error_events": 0,
+        "subagent_runs": 0,
+        "hypothesis_checks": 0,
+    }
 
     if parent_run_id and resume_checkpoint_step:
         parent_ws = RunWorkspace(cfg.runs_dir, parent_run_id)
@@ -568,6 +574,17 @@ async def execute_run(
         summary.status = "stopped"
         summary.error = "stopped_by_user"
         summary.failure_category = "stopped"
+    except ContentFilterError as exc:
+        summary.status = "failed"
+        summary.error = f"content_filter: {exc}"
+        summary.failure_category = "content_filter"
+        summary.lead_steps = budget.lead_steps
+        summary.total_tool_calls = budget.tool_calls
+        summary.subagent_runs = int(metrics.get("subagent_runs") or 0)
+        summary.dangling_repairs = int(metrics.get("dangling_repairs") or 0)
+        summary.source_error_events = int(metrics.get("source_error_events") or 0)
+        summary.hypothesis_checks = int(metrics.get("hypothesis_checks") or 0)
+        summary.tokens = tokens
     except Exception as exc:
         summary.status = "failed"
         summary.error = f"{type(exc).__name__}: {exc}"

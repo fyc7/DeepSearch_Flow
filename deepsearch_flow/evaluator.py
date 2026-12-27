@@ -112,6 +112,8 @@ def classify_failure(
     if summary.status == "budget_exhausted":
         return "budget_exhausted"
     if summary.status == "failed":
+        if "content_filter" in (summary.error or "").lower():
+            return "content_filter"
         return "runtime_error"
     if summary.exact_match is True or summary.semantic_match is True:
         return "" if summary.citation_ok else "missing_citation"

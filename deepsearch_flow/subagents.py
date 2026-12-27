@@ -16,7 +16,7 @@ from typing import Any, Callable, Literal, Optional
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 
-from .config import FlowConfig, extract_token_usage
+from .config import FlowConfig, extract_token_usage, is_content_filtered
 from .events import TraceEmitter
 from .middlewares import BudgetGuard, repair_dangling_tool_calls, strip_task_tool
 from .schemas import CitationRecord, HypothesisItem, ResearchBrief, SearchBatch, SubagentResult
@@ -625,6 +625,23 @@ async def run_subagent(
             )
             resp = await llm_with_tools.ainvoke(messages)
             _local_sink(extract_token_usage(resp))
+            if is_content_filtered(resp):
+                transcript_log.append({"turn": turn, "content_filter": True})
+                return SubagentResult(
+                    task_id=task_id,
+                    agent_type=agent_type,
+                    instruction=instruction,
+                    context_mode=context_mode,
+                    status="error",
+                    summary="模型服务端触发 content_filter（输出被清空）",
+                    citation_ids=cids_seen,
+                    source_errors={**source_errors_acc, "content_filter": "finish_reason=content_filter"},
+                    tool_calls=local_tool_calls,
+                    executed_queries=list(executed_queries),
+                    tokens=local_tokens,
+                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                    error="CONTENT_FILTERED",
+                )
             messages.append(resp)
             final_text = str(getattr(resp, "content", "") or "").strip()
             tcs = getattr(resp, "tool_calls", None) or []
@@ -676,6 +693,23 @@ async def run_subagent(
             try:
                 final_resp = await flash_llm.ainvoke(messages)
                 _local_sink(extract_token_usage(final_resp))
+                if is_content_filtered(final_resp):
+                    transcript_log.append({"turn": max_turns + 1, "forced_summary": True, "content_filter": True})
+                    return SubagentResult(
+                        task_id=task_id,
+                        agent_type=agent_type,
+                        instruction=instruction,
+                        context_mode=context_mode,
+                        status="error",
+                        summary="模型服务端触发 content_filter（输出被清空）",
+                        citation_ids=cids_seen,
+                        source_errors={**source_errors_acc, "content_filter": "finish_reason=content_filter"},
+                        tool_calls=local_tool_calls,
+                        executed_queries=list(executed_queries),
+                        tokens=local_tokens,
+                        elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                        error="CONTENT_FILTERED",
+                    )
                 final_text = str(getattr(final_resp, "content", "") or "").strip()
                 transcript_log.append({"turn": max_turns + 1, "forced_summary": True, "content": final_text[:1200]})
             except Exception as exc:
@@ -948,22 +982,27 @@ async def verify_hypothesis_item(
             )
             resp = await flash_llm.ainvoke([HumanMessage(content=prompt)])
             token_sink(extract_token_usage(resp))
-            obj = _parse_json_dict(str(getattr(resp, "content", "") or "")) or {}
-            raw_v = str(obj.get("verdict") or obj.get("status") or "insufficient").strip().lower()
-            if raw_v in ("verified", "supported"):
-                verdict = "supported"
-            elif raw_v in ("discarded", "rejected"):
-                verdict = "rejected"
-            else:
+            if is_content_filtered(resp):
                 verdict = "insufficient"
-            conflict_confirmed = bool(obj.get("conflict_confirmed", False))
-            rejected_pattern = str(obj.get("rejected_pattern") or "").strip()[:120]
-            confirmed_sub = str(obj.get("confirmed_subclaim") or "").strip()[:200]
-            remaining_sub = str(obj.get("remaining_subclaim") or "").strip()[:200]
-            evidence_note = str(obj.get("summary") or obj.get("evidence") or "").strip()[:240]
-            raw_cids = [str(x).strip() for x in (obj.get("citation_ids") or []) if str(x).strip()]
-            out_cids = list(dict.fromkeys(raw_cids or cids))
-            rewrite_queries = [str(q).strip() for q in (obj.get("rewrite_queries") or []) if str(q).strip()][:3]
+                evidence_note = "模型服务端触发 content_filter（输出被清空）"
+                source_errors_acc["content_filter"] = "finish_reason=content_filter"
+            else:
+                obj = _parse_json_dict(str(getattr(resp, "content", "") or "")) or {}
+                raw_v = str(obj.get("verdict") or obj.get("status") or "insufficient").strip().lower()
+                if raw_v in ("verified", "supported"):
+                    verdict = "supported"
+                elif raw_v in ("discarded", "rejected"):
+                    verdict = "rejected"
+                else:
+                    verdict = "insufficient"
+                conflict_confirmed = bool(obj.get("conflict_confirmed", False))
+                rejected_pattern = str(obj.get("rejected_pattern") or "").strip()[:120]
+                confirmed_sub = str(obj.get("confirmed_subclaim") or "").strip()[:200]
+                remaining_sub = str(obj.get("remaining_subclaim") or "").strip()[:200]
+                evidence_note = str(obj.get("summary") or obj.get("evidence") or "").strip()[:240]
+                raw_cids = [str(x).strip() for x in (obj.get("citation_ids") or []) if str(x).strip()]
+                out_cids = list(dict.fromkeys(raw_cids or cids))
+                rewrite_queries = [str(q).strip() for q in (obj.get("rewrite_queries") or []) if str(q).strip()][:3]
         except Exception as exc:
             verdict = "insufficient"
             evidence_note = f"快查裁决异常：{type(exc).__name__}"
