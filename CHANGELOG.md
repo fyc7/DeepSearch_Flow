@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.7.10 (2026-12-27) — `fetch` 可观测补齐 + 摘要来源防洗白 + PDF 先选再排后截
+
+- **`fetch` 成功事件补齐**（`subagents.py`）：抓取成功时同步发射 `fetch` 事件（`status="ok"`，含 `fetcher` / `quality` / `chars`），低质壳标 `warn`，使真实抓取成功率与耗时独立可见。
+- **证据来源质量标记防“洗白”**（`schemas.py`、`tools/citations.py`、`tools/compress.py`、`subagents.py`、`graph.py`、`mentor.py`）：`CitationRecord` 新增 `fetcher` / `quality` 字段（默认兼容旧断点）；同页同句若后续拿到全文则原地升级质量；`snippet_only` 进入压缩器时注入保守提取提示，下游 `Lead`/`Mentor`/`终审` 提示词统一显式标注 `[仅摘要]`，工具返回 JSON 同步透传 `fetcher` / `quality`。
+- **PDF 解析改为「先选再排最后截取」**（`tools/fetch_tool.py`）：上限由 `8` 页扩至 `60` 页并保留 `[第N页]` 标记与元数据标题；先提取全段，再按 `query`（去重词项）切块排序选段，**最后**按 `fetch_max_chars` 截断。
+
+---
+
 ## v0.7.9 (2026-12-27) — 拧紧老师「真进展 vs 假进展」标尺
 
 - **明确区分真/假进展**（`mentor.py`）：在 `MENTOR_WATCH_PROMPT` 明确“只有 `open_issues` 实质缩小/关闭或核心候选获得锁定/排除证据才算 `progress`；重复确认已 `verified` 背景约束或未获正文空搜（未搜到 ≠ 有效消元）一律算 `stagnation/missing_evidence`”；向 `facts` 显式注入 `newly_settled_ids` 与 `already_verified_ids`。

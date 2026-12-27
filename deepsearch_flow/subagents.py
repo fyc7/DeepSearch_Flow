@@ -246,6 +246,24 @@ async def execute_search_pipeline(
             )
             if doc is None:
                 return None
+        else:
+            q_ok = (doc.quality or "ok") == "ok"
+            emitter.emit(
+                "fetch",
+                span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
+                parent_id=parent_span_id,
+                agent=agent_label,
+                title=f"抓取{'成功' if q_ok else '低质'}: {item.title[:34] or item.url[:34]}",
+                status="ok" if q_ok else "warn",
+                elapsed_ms=int((time.perf_counter() - tf) * 1000),
+                data={
+                    "url": item.url,
+                    "fetcher": doc.fetcher,
+                    "quality": doc.quality,
+                    "chars": len(doc.content or ""),
+                    "snippet_fallback": False,
+                },
+            )
 
         ev = await compress_document(
             flash_llm,
@@ -266,6 +284,8 @@ async def execute_search_pipeline(
                     claim_hint=objective,
                     source_agent=agent_label,
                     verified=(agent_label.startswith("verifier") or agent_label.startswith("hyp:")),
+                    fetcher=doc.fetcher,
+                    quality=doc.quality,
                 )
                 registered_cids.append(rec.id)
         if not ev.relevant and dead_urls is not None and q_key and doc.quality != "snippet_only":
@@ -291,7 +311,7 @@ async def execute_search_pipeline(
                 "citation_ids": registered_cids,
             },
         )
-        return (ev, registered_cids)
+        return (ev, registered_cids, doc.fetcher, doc.quality)
 
     raw_items = await asyncio.gather(*(_fetch_and_compress(it) for it in to_fetch), return_exceptions=True)
     evidences_out = []
@@ -300,7 +320,7 @@ async def execute_search_pipeline(
     for row in raw_items:
         if not row or isinstance(row, Exception):
             continue
-        ev, cids = row
+        ev, cids, doc_fetcher, doc_quality = row
         if not ev.relevant:
             continue
         cids_all.extend(cids)
@@ -314,6 +334,8 @@ async def execute_search_pipeline(
                 "citation_ids": cids,
                 "title": ev.title,
                 "url": ev.url,
+                "fetcher": doc_fetcher,
+                "quality": doc_quality,
                 "bullets": ev.bullets,
                 "aliases": ev.aliases,
                 "quotes": ev.quotes,

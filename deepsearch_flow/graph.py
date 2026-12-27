@@ -41,7 +41,7 @@ from .middlewares import (
 from .schemas import ConstraintCheck, HypothesisItem, ResearchBrief, SubagentResult, TokenTotals
 from .skills import SkillRegistry
 from .subagents import run_subagent, verify_hypothesis_item
-from .tools.citations import CitationRegistry
+from .tools.citations import CitationRegistry, citation_quality_tag
 from .workspace import RunWorkspace
 
 
@@ -341,7 +341,7 @@ def _build_referenced_citations_text(
         if cu not in wanted:
             wanted.append(cu)
     lines = [
-        f"[{by_id[k].id}] {'✓' if by_id[k].verified else '·'} {by_id[k].title} | {by_id[k].quote}"
+        f"[{by_id[k].id}] {'✓' if by_id[k].verified else '·'}{citation_quality_tag(by_id[k])} {by_id[k].title} | {by_id[k].quote}"
         for k in wanted
     ]
     return "\n".join(lines) or "（无引用）"
@@ -769,7 +769,7 @@ def build_flow_runtime(
                 -rubric_score(h),
             ),
         )
-        cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
+        cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'}{citation_quality_tag(c)} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
         mg = (state.get("mentor_guidance") or "").strip()
         mentor_block = f"\n\n=== 外侧老师纠偏提醒 ===\n{mg}\n请优先评估并回应上述方向建议（或用新证据说明为何坚持原方向）。" if mg else ""
         last_review = previous_watch(state.get("mentor_reviews") or [])
@@ -1350,7 +1350,7 @@ def build_flow_runtime(
             for r in (state.get("subagent_results") or [])[-12:]
         ]
         cit_text = "\n".join(
-            f"[{c.id}] {'✓' if c.verified else '·'} {c.title} | {c.url} | {c.quote[:160]}"
+            f"[{c.id}] {'✓' if c.verified else '·'}{citation_quality_tag(c)} {c.title} | {c.url} | {c.quote[:160]}"
             for c in citations.all_records()
         ) or "（无引用）"
         prompt = FINALIZE_PROMPT.format(

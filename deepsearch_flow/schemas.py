@@ -58,6 +58,8 @@ class CitationRecord(BaseModel):
     claim_hint: str = ""
     source_agent: str = ""
     verified: bool = False
+    fetcher: str = ""
+    quality: str = "ok"
 
 
 class CompressedEvidence(BaseModel):

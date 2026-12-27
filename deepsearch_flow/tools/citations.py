@@ -28,6 +28,28 @@ def _norm_quote(quote: str) -> str:
     return _QUOTE_NOISE_RE.sub("", (quote or "").casefold())
 
 
+def citation_quality_tag(rec: CitationRecord) -> str:
+    """在下游提示词中显式标记非全文来源，避免 snippet_only 摘要被“洗白”。"""
+    q = (getattr(rec, "quality", "") or "").strip()
+    if q == "snippet_only":
+        return " [仅摘要]"
+    if q and q != "ok":
+        return " [低质]"
+    return ""
+
+
+def _should_upgrade_quality(old_quality: str, new_quality: str) -> bool:
+    old_q = (old_quality or "").strip()
+    new_q = (new_quality or "").strip()
+    if not new_q:
+        return False
+    if old_q != "ok" and new_q == "ok":
+        return True
+    if old_q == "snippet_only" and new_q != "snippet_only":
+        return True
+    return False
+
+
 class CitationRegistry:
     def __init__(self, initial: Optional[list[dict]] = None):
         self._lock = threading.Lock()
@@ -51,9 +73,13 @@ class CitationRegistry:
         claim_hint: str = "",
         source_agent: str = "",
         verified: bool = False,
+        fetcher: str = "",
+        quality: str = "ok",
     ) -> CitationRecord:
         clean_url = (url or "").strip()
         clean_quote = (quote or "").strip()
+        clean_fetcher = (fetcher or "").strip()
+        clean_quality = (quality or "ok").strip()
         nu, nq = _norm_url(clean_url), _norm_quote(clean_quote)
         key = (nu, nq[:160])
         with self._lock:
@@ -63,6 +89,12 @@ class CitationRegistry:
                     if rec.id == existing_id:
                         if verified and not rec.verified:
                             rec.verified = True
+                        if _should_upgrade_quality(rec.quality, clean_quality):
+                            rec.quality = clean_quality
+                            if clean_fetcher:
+                                rec.fetcher = clean_fetcher
+                        elif not rec.fetcher and clean_fetcher:
+                            rec.fetcher = clean_fetcher
                         return rec
             # 同页近似重复引文去重（防轻微空白/截断差重复发放新 C# ID）
             if nu and len(nq) >= 30:
@@ -73,6 +105,12 @@ class CitationRegistry:
                     if len(shorter) >= 30 and shorter in longer:
                         if verified and not rec.verified:
                             rec.verified = True
+                        if _should_upgrade_quality(rec.quality, clean_quality):
+                            rec.quality = clean_quality
+                            if clean_fetcher:
+                                rec.fetcher = clean_fetcher
+                        elif not rec.fetcher and clean_fetcher:
+                            rec.fetcher = clean_fetcher
                         return rec
             cid = f"C{len(self._records) + 1}"
             rec = CitationRecord(
@@ -83,6 +121,8 @@ class CitationRegistry:
                 claim_hint=(claim_hint or "").strip()[:200],
                 source_agent=source_agent,
                 verified=verified,
+                fetcher=clean_fetcher,
+                quality=clean_quality,
             )
             self._records.append(rec)
             self._by_key[key] = cid

@@ -10,7 +10,7 @@ from .ledger import (
     add_proposals, affected_ids, apply_ledger_ops, clean, ids, review_dependents, rows,
     rubric_score, valid_refs,
 )
-from .tools.citations import CitationRegistry
+from .tools.citations import CitationRegistry, citation_quality_tag
 
 
 SHARED_RUBRIC_RULES = """统一选猜与方向决策标尺（Shared Rubric · 几何平均得分 = (confidence × scope_reduction × verifiability)^(1/3)）：
@@ -123,7 +123,7 @@ def _observations(old: list[dict], items: list[dict]) -> list[dict]:
 
 
 def _quotes(citations: CitationRegistry, keys: list[str], limit: int = 400) -> list[str]:
-    return [f"[{r.id}] {r.title} | {r.quote[:limit]}" for r in citations.get_by_ids(keys)]
+    return [f"[{r.id}]{citation_quality_tag(r)} {r.title} | {r.quote[:limit]}" for r in citations.get_by_ids(keys)]
 
 
 async def review_round(

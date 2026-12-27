@@ -69,12 +69,18 @@ async def compress_document(
     if len(content) > max_doc_chars:
         content = content[:max_doc_chars]
 
+    quality_note = (
+        "\n【来源质量提示】：正文抓取失败，下方仅是搜索引擎预览摘要（snippet_only，未读全文）。"
+        "请保守提取摘要中明确写出的事实，严禁补全未出现的上下文或细节。\n"
+        if (getattr(doc, "quality", "") or "") == "snippet_only"
+        else ""
+    )
     prompt = COMPRESS_PROMPT.format(
         question=question,
         objective=objective,
         title=doc.title or doc.url,
         url=doc.url,
-        content=content,
+        content=f"{quality_note}{content}",
     )
     try:
         resp = await asyncio.wait_for(flash_llm.ainvoke([HumanMessage(content=prompt)]), timeout=timeout_s)

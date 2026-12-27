@@ -434,3 +434,108 @@ async def test_dead_urls_skips_known_irrelevant_before_rerank(tmp_path: Path):
         budget=budget, seen_urls=set(), source_errors_acc={}, dead_urls=dead_urls,
     )
     assert rerank_calls == 2
+
+
+async def test_v0710_fetch_ok_event_provenance_and_pdf_rank_before_truncate(tmp_path: Path, monkeypatch):
+    import json
+    import sys
+    import types
+
+    from deepsearch_flow.config import FlowConfig, ModelSpec
+    from deepsearch_flow.events import TraceEmitter
+    from deepsearch_flow.middlewares import BudgetGuard
+    from deepsearch_flow.schemas import Document
+    from deepsearch_flow.subagents import execute_search_pipeline
+    from deepsearch_flow.tools.citations import citation_quality_tag
+    from deepsearch_flow.tools.compress import compress_document
+    from deepsearch_flow.tools.fetch_tool import SimpleFetcher
+
+    # 1) CitationRegistry 保存 fetcher/quality，支持从 snippet_only 升级为 ok，并输出 [仅摘要] 标签
+    reg = CitationRegistry()
+    c_snip = reg.add(
+        url="https://doc.example/item",
+        title="Item",
+        quote="Exact long quote from preview snippet about target.",
+        source_agent="explorer:1",
+        fetcher="snippet_fallback",
+        quality="snippet_only",
+    )
+    assert c_snip.quality == "snippet_only" and citation_quality_tag(c_snip) == " [仅摘要]"
+    c_full = reg.add(
+        url="https://doc.example/item",
+        title="Item",
+        quote="Exact long quote from preview snippet about target.",
+        source_agent="verifier:1",
+        verified=True,
+        fetcher="simple",
+        quality="ok",
+    )
+    assert c_full.id == c_snip.id and c_full.quality == "ok" and c_full.fetcher == "simple"
+    assert citation_quality_tag(c_full) == ""
+
+    # 2) compress_document 针对 snippet_only 显式注入保守提取提示
+    seen_compress_prompts: list[str] = []
+
+    class _FakeFlash:
+        async def ainvoke(self, messages):
+            txt = str(messages[0].content)
+            seen_compress_prompts.append(txt)
+            if "重排过滤器" in txt:
+                return AIMessage(content='[{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "ok"}]')
+            return AIMessage(content='{"relevant": true, "bullets": ["fact"], "aliases": [], "quotes": ["quote text here"]}')
+
+    await compress_document(
+        _FakeFlash(),
+        question="Q",
+        objective="obj",
+        doc=Document(url="https://a.example", title="A", content="preview text", fetcher="snippet_fallback", quality="snippet_only"),
+    )
+    assert seen_compress_prompts and "snippet_only" in seen_compress_prompts[0]
+
+    # 3) execute_search_pipeline 成功抓取也会发 status="ok" 的 fetch 事件，并透传 quality/fetcher
+    class _OkFetcher:
+        async def fetch(self, url, query=None):
+            return Document(url=url, title="Full Page", content="full body content", fetcher="simple", quality="ok")
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+    )
+    ws = RunWorkspace(cfg.runs_dir, "fetch_ok_test")
+    em = TraceEmitter(ws.trace_path, "fetch_ok_test")
+    cits = CitationRegistry()
+    out_json, _, _ = await execute_search_pipeline(
+        query="alpha target", objective="obj", question="Q", agent_label="explorer:1", parent_span_id="p1",
+        cfg=cfg,
+        searcher=MultiSourceSearcher([_StubSource("exa", [SearchResult(title="T", url="https://ok.example/p", snippet="s", source="exa")])]),
+        fetcher=_OkFetcher(), flash_llm=_FakeFlash(), citations=cits, workspace=ws, emitter=em,
+        token_sink=lambda _: None, budget=BudgetGuard(cfg.guardrails), seen_urls=set(), source_errors_acc={},
+    )
+    evts = [json.loads(line) for line in ws.trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    fetch_evts = [e for e in evts if e["type"] == "fetch"]
+    assert len(fetch_evts) == 1 and fetch_evts[0]["status"] == "ok"
+    assert fetch_evts[0]["data"]["fetcher"] == "simple" and fetch_evts[0]["data"]["snippet_fallback"] is False
+    parsed_out = json.loads(out_json)
+    assert parsed_out["evidence"][0]["quality"] == "ok" and parsed_out["evidence"][0]["fetcher"] == "simple"
+
+    # 4) PDF 解析：先选（超过 8 页）-> 再按 query 排序选块 -> 最后截断
+    class _FakePage:
+        def __init__(self, text):
+            self._text = text
+
+        def extract_text(self):
+            return self._text
+
+    class _FakePdfReader:
+        def __init__(self, _buf):
+            self.metadata = types.SimpleNamespace(title="Demo Report")
+            self.pages = [_FakePage(f"Filler paragraph {i} " * 30) for i in range(11)]
+            self.pages.append(_FakePage("Target needle_keyword appears here on page twelve with key evidence."))
+
+    monkeypatch.setitem(sys.modules, "pypdf", types.SimpleNamespace(PdfReader=_FakePdfReader))
+    sf = SimpleFetcher(RetrievalConfig(fetch_max_chars=500, fetch_query_topk=2, fetch_query_chunk_size=300, fetch_query_chunk_overlap=50))
+    pdf_doc = sf._parse_pdf("https://pdf.example/doc.pdf", b"%PDF-fake", query="needle_keyword evidence")
+    assert pdf_doc.title == "Demo Report" and pdf_doc.fetcher == "simple_pdf"
+    assert "needle_keyword" in pdf_doc.content and "[第12页]" in pdf_doc.content
+    assert len(pdf_doc.content) <= 520

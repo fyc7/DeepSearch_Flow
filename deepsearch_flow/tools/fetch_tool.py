@@ -147,7 +147,8 @@ def _extract_query_passages(
     chunks = _chunk_text(text, chunk_size=chunk_size, overlap=overlap)
     if len(chunks) <= top_k:
         return text
-    terms = [t.strip().lower() for t in re.split(r"[\s,;，。！？:：()\[\]{}\"'`]+", query) if len(t.strip()) >= 2]
+    raw_terms = [t.strip().lower() for t in re.split(r"[\s,;，。！？:：()\[\]{}\"'`]+", query) if len(t.strip()) >= 2]
+    terms = list(dict.fromkeys(raw_terms))
     if not terms:
         return text
     scored = []
@@ -190,7 +191,7 @@ class SimpleFetcher:
             resp.raise_for_status()
             ct = (resp.headers.get("content-type") or "").lower()
             if "pdf" in ct or url.lower().endswith(".pdf"):
-                return await asyncio.to_thread(self._parse_pdf, url, resp.content)
+                return await asyncio.to_thread(self._parse_pdf, url, resp.content, query)
         return await asyncio.to_thread(self._parse_html, url, resp, query)
 
     def _parse_html(self, url: str, resp: httpx.Response, query: Optional[str]) -> Document:
@@ -211,16 +212,34 @@ class SimpleFetcher:
         )
         return Document(url=url, title=title, content=text, fetcher=self.name)
 
-    def _parse_pdf(self, url: str, data: bytes) -> Document:
+    def _parse_pdf(self, url: str, data: bytes, query: Optional[str] = None) -> Document:
         from pypdf import PdfReader
 
         reader = PdfReader(io.BytesIO(data))
-        max_pages = min(8, len(reader.pages))
-        pages = [reader.pages[i].extract_text() or "" for i in range(max_pages)]
+        max_pages = min(60, len(reader.pages))
+        pages: list[str] = []
+        for i in range(max_pages):
+            txt = (reader.pages[i].extract_text() or "").strip()
+            if txt:
+                pages.append(f"[第{i + 1}页]\n{txt}")
+        # 先提取全段 -> 再按 query 排序选块 -> 最后按 fetch_max_chars 截取
         content = _clean_text("\n\n".join(pages))
+        content = _extract_query_passages(
+            content,
+            query,
+            top_k=self.cfg.fetch_query_topk,
+            chunk_size=self.cfg.fetch_query_chunk_size,
+            overlap=self.cfg.fetch_query_chunk_overlap,
+        )
         if len(content) > self.cfg.fetch_max_chars:
             content = content[: self.cfg.fetch_max_chars] + "\n\n[内容截断]"
-        return Document(url=url, title="PDF Document", content=content, fetcher="simple_pdf")
+        meta_title = ""
+        try:
+            if reader.metadata and getattr(reader.metadata, "title", None):
+                meta_title = str(reader.metadata.title).strip()
+        except Exception:
+            meta_title = ""
+        return Document(url=url, title=meta_title or "PDF Document", content=content, fetcher="simple_pdf")
 
 
 class JinaReaderFetcher:
