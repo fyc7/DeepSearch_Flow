@@ -19,7 +19,7 @@ from langchain_core.tools import tool
 from .config import FlowConfig, extract_token_usage, is_content_filtered
 from .events import TraceEmitter
 from .middlewares import BudgetGuard, repair_dangling_tool_calls, strip_task_tool
-from .schemas import CitationRecord, HypothesisItem, ResearchBrief, SearchBatch, SubagentResult
+from .schemas import CitationRecord, Document, HypothesisItem, ResearchBrief, SearchBatch, SubagentResult
 from .skills import SkillRegistry
 from .tools.academic import search_academic
 from .tools.citations import CitationRegistry
@@ -72,6 +72,36 @@ def _query_dedup_key(query: str) -> str:
     return " ".join(tokens)
 
 
+def _query_semantic_key(query: str) -> str:
+    """查重键：仅去引号/标点与 AND/OR 布尔连词并排序（保留 paper 等实义词防误伤）。"""
+    tokens = sorted(
+        {
+            t
+            for t in re.findall(r"[a-z0-9\u4e00-\u9fff]+", (query or "").casefold())
+            if t and t not in ("and", "or")
+        }
+    )
+    return " ".join(tokens)
+
+
+def _cache_doc(url_cache: Optional[dict[str, Document]], nu: str, doc: Document) -> None:
+    if url_cache is None or not nu:
+        return
+    prev = url_cache.get(nu)
+    if prev is None:
+        url_cache[nu] = doc
+        return
+    prev_q = prev.quality or "ok"
+    new_q = doc.quality or "ok"
+    # 只允许低质量 → 高质量升级，绝不用失败摘要覆盖已抓到的正文
+    if new_q == "ok" and prev_q != "ok":
+        url_cache[nu] = doc
+    elif new_q == "snippet_only" and (prev_q == "empty_body" or prev_q.startswith("short_shell")):
+        url_cache[nu] = doc
+    elif new_q == "snippet_only" and prev_q == "snippet_only" and len(doc.content or "") > len(prev.content or "") + 40:
+        url_cache[nu] = doc
+
+
 async def execute_search_pipeline(
     *,
     query: str,
@@ -91,6 +121,7 @@ async def execute_search_pipeline(
     seen_urls: set[str],
     source_errors_acc: dict[str, str],
     dead_urls: Optional[set[tuple[str, str]]] = None,
+    url_cache: Optional[dict[str, Document]] = None,
     batch_override: Optional[SearchBatch] = None,
     source_tag: str = "",
 ) -> tuple[str, list[str], dict[str, list[str]]]:
@@ -126,13 +157,9 @@ async def execute_search_pipeline(
     )
 
     if not batch.results:
-        payload = {
-            "query": query,
-            "empty_reason": batch.empty_reason,
-            "source_counts": batch.source_counts,
-            "source_errors": batch.source_errors,
-            "evidence": [],
-        }
+        payload: dict[str, Any] = {"query": query, "empty_reason": batch.empty_reason, "evidence": []}
+        if batch.source_errors:
+            payload["source_errors"] = batch.source_errors
         return json.dumps(payload, ensure_ascii=False), [], {}
 
     q_key = _query_dedup_key(query)
@@ -205,67 +232,143 @@ async def execute_search_pipeline(
 
     async def _fetch_and_compress(item):
         tf = time.perf_counter()
-        n_fetchers = len(fetcher.fetchers) if hasattr(fetcher, "fetchers") else 1
-        outer_timeout = cfg.retrieval.fetch_timeout_s * max(1, min(n_fetchers, 2)) + 5.0
+        nu = MultiSourceSearcher._normalize_url(item.url)
+        snip = (getattr(item, "snippet", "") or "").strip()
+        cached_doc = url_cache.get(nu) if (url_cache is not None and nu) else None
         doc = None
         fetch_err = ""
-        try:
-            doc = await asyncio.wait_for(
-                fetcher.fetch(item.url, query=f"{objective} {query}"),
-                timeout=outer_timeout,
-            )
-        except Exception as exc:
-            detail = str(exc).strip()[:200]
-            fetch_err = (
-                f"TimeoutError: 抓取超时 (>{int(outer_timeout)}s)"
-                if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and not detail
-                else f"{type(exc).__name__}: {detail}"
-            )
-            snip = (getattr(item, "snippet", "") or "").strip()
-            if len(snip) >= 24:
-                from .schemas import Document as _Doc
-
-                doc = _Doc(
-                    url=item.url,
-                    title=item.title,
-                    content=f"[搜索摘要保底，正文抓取失败]\n{snip}",
-                    fetcher="snippet_fallback",
-                    quality="snippet_only",
+        if cached_doc is not None:
+            cq = cached_doc.quality or "ok"
+            if cq == "ok":
+                doc = cached_doc
+                emitter.emit(
+                    "fetch",
+                    span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
+                    parent_id=parent_span_id,
+                    agent=agent_label,
+                    title=f"命中缓存(0ms): {item.title[:34] or item.url[:34]}",
+                    status="ok",
+                    elapsed_ms=0,
+                    data={"url": item.url, "fetcher": f"cache:{cached_doc.fetcher}", "quality": cq, "chars": len(doc.content or ""), "cached": True},
                 )
-            emitter.emit(
-                "fetch",
-                span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
-                parent_id=parent_span_id,
-                agent=agent_label,
-                title=f"抓取{'降级摘要' if doc else '失败'}: {item.title[:34] or item.url[:34]}",
-                status="warn",
-                elapsed_ms=int((time.perf_counter() - tf) * 1000),
-                data={
-                    "url": item.url,
-                    "error": fetch_err,
-                    "snippet_fallback": doc is not None,
-                },
-            )
-            if doc is None:
+            elif cq == "snippet_only" and len(snip) <= len(cached_doc.content or "") + 40:
+                emitter.emit(
+                    "fetch",
+                    span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
+                    parent_id=parent_span_id,
+                    agent=agent_label,
+                    title=f"跳过重复付费墙/失败页: {item.title[:30] or item.url[:30]}",
+                    status="muted",
+                    elapsed_ms=0,
+                    data={"url": item.url, "fetcher": "cache:snippet_only", "quality": cq, "cached": True, "skipped_repeat_snippet": True},
+                )
                 return None
-        else:
-            q_ok = (doc.quality or "ok") == "ok"
-            emitter.emit(
-                "fetch",
-                span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
-                parent_id=parent_span_id,
-                agent=agent_label,
-                title=f"抓取{'成功' if q_ok else '低质'}: {item.title[:34] or item.url[:34]}",
-                status="ok" if q_ok else "warn",
-                elapsed_ms=int((time.perf_counter() - tf) * 1000),
-                data={
-                    "url": item.url,
-                    "fetcher": doc.fetcher,
-                    "quality": doc.quality,
-                    "chars": len(doc.content or ""),
-                    "snippet_fallback": False,
-                },
-            )
+            elif cq == "empty_body" or cq.startswith("short_shell"):
+                emitter.emit(
+                    "fetch",
+                    span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
+                    parent_id=parent_span_id,
+                    agent=agent_label,
+                    title=f"跳过已知空壳页: {item.title[:32] or item.url[:32]}",
+                    status="muted",
+                    elapsed_ms=0,
+                    data={"url": item.url, "fetcher": "cache:empty", "quality": cq, "cached": True, "skipped_empty": True},
+                )
+                return None
+
+        if doc is None:
+            n_fetchers = len(fetcher.fetchers) if hasattr(fetcher, "fetchers") else 1
+            outer_timeout = cfg.retrieval.fetch_timeout_s * max(1, min(n_fetchers, 2)) + 5.0
+            try:
+                doc = await asyncio.wait_for(
+                    fetcher.fetch(item.url, query=f"{objective} {query}"),
+                    timeout=outer_timeout,
+                )
+            except Exception as exc:
+                detail = str(exc).strip()[:200]
+                fetch_err = (
+                    f"TimeoutError: 抓取超时 (>{int(outer_timeout)}s)"
+                    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) and not detail
+                    else f"{type(exc).__name__}: {detail}"
+                )
+                if len(snip) >= 24:
+                    doc = Document(
+                        url=item.url,
+                        title=item.title,
+                        content=f"[搜索摘要保底，正文抓取失败]\n{snip}",
+                        fetcher="snippet_fallback",
+                        quality="snippet_only",
+                    )
+                    _cache_doc(url_cache, nu, doc)
+                else:
+                    _cache_doc(url_cache, nu, Document(url=item.url, title=item.title, content="", fetcher="failed", quality="empty_body"))
+                emitter.emit(
+                    "fetch",
+                    span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
+                    parent_id=parent_span_id,
+                    agent=agent_label,
+                    title=f"抓取{'降级摘要' if doc else '失败'}: {item.title[:34] or item.url[:34]}",
+                    status="warn",
+                    elapsed_ms=int((time.perf_counter() - tf) * 1000),
+                    data={"url": item.url, "error": fetch_err, "snippet_fallback": doc is not None},
+                )
+                if doc is None:
+                    return None
+            else:
+                orig_q = doc.quality or "ok"
+                if orig_q == "empty_body" or orig_q.startswith("short_shell"):
+                    # 结构②：空壳页绝不送 Flash 白压缩，有足够搜索摘要则降级保底，否则跳过
+                    if len(snip) >= 24:
+                        doc = Document(
+                            url=item.url,
+                            title=item.title,
+                            content=f"[搜索摘要保底，网页为空壳/{orig_q}]\n{snip}",
+                            fetcher=f"{doc.fetcher}+snippet_fallback",
+                            quality="snippet_only",
+                        )
+                        _cache_doc(url_cache, nu, doc)
+                        emitter.emit(
+                            "fetch",
+                            span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
+                            parent_id=parent_span_id,
+                            agent=agent_label,
+                            title=f"空壳改摘要保底: {item.title[:32] or item.url[:32]}",
+                            status="warn",
+                            elapsed_ms=int((time.perf_counter() - tf) * 1000),
+                            data={"url": item.url, "fetcher": doc.fetcher, "quality": "snippet_only", "orig_quality": orig_q, "snippet_fallback": True},
+                        )
+                    else:
+                        _cache_doc(url_cache, nu, doc)
+                        emitter.emit(
+                            "fetch",
+                            span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
+                            parent_id=parent_span_id,
+                            agent=agent_label,
+                            title=f"跳过空壳页(无摘要): {item.title[:30] or item.url[:30]}",
+                            status="warn",
+                            elapsed_ms=int((time.perf_counter() - tf) * 1000),
+                            data={"url": item.url, "fetcher": doc.fetcher, "quality": orig_q, "skipped_empty": True, "snippet_fallback": False},
+                        )
+                        return None
+                else:
+                    _cache_doc(url_cache, nu, doc)
+                    q_ok = orig_q == "ok"
+                    emitter.emit(
+                        "fetch",
+                        span_id=f"{span_id}_f_{abs(hash(item.url)) % 9999}",
+                        parent_id=parent_span_id,
+                        agent=agent_label,
+                        title=f"抓取{'成功' if q_ok else '低质'}: {item.title[:34] or item.url[:34]}",
+                        status="ok" if q_ok else "warn",
+                        elapsed_ms=int((time.perf_counter() - tf) * 1000),
+                        data={
+                            "url": item.url,
+                            "fetcher": doc.fetcher,
+                            "quality": doc.quality,
+                            "chars": len(doc.content or ""),
+                            "snippet_fallback": False,
+                        },
+                    )
 
         ev = await compress_document(
             flash_llm,
@@ -344,14 +447,12 @@ async def execute_search_pipeline(
             }
         )
 
-    payload = {
-        "query": query,
-        "empty_reason": batch.empty_reason,
-        "source_counts": batch.source_counts,
-        "source_errors": batch.source_errors,
-        "elapsed_ms": int((time.perf_counter() - t0) * 1000),
-        "evidence": evidences_out,
-    }
+    # 结构③：精简回传给子代理大模型的回执（Trace 日志仍完整记录耗时与来源数）
+    payload: dict[str, Any] = {"evidence": evidences_out}
+    if batch.empty_reason != "ok":
+        payload["empty_reason"] = batch.empty_reason
+    if batch.source_errors:
+        payload["source_errors"] = batch.source_errors
     return json.dumps(payload, ensure_ascii=False), cids_all, aliases_acc
 
 
@@ -381,6 +482,8 @@ async def run_subagent(
     agent_label_override: str = "",
     cancel_event: Optional[asyncio.Event] = None,
     dead_urls: Optional[set[tuple[str, str]]] = None,
+    url_cache: Optional[dict[str, Document]] = None,
+    seen_queries: Optional[set[str]] = None,
 ) -> tuple[SubagentResult, dict[str, Any]]:
     """在独立隔间运行 explorer 或 verifier 子代理，强制超时隔离并禁止递归派生。
     返回 (SubagentResult, extra_meta)，extra_meta 含 conflict_confirmed / rejected_pattern / rewrite_queries。
@@ -409,6 +512,7 @@ async def run_subagent(
 
     local_tokens = 0
     local_tool_calls = 0
+    dup_rejects = 0
     executed_queries: list[str] = []
     if agent_type == "explorer":
         search_cap = max(1, min(int(cfg.guardrails.max_searches_per_explorer), int(cfg.guardrails.max_searches_per_subagent)))
@@ -435,7 +539,7 @@ async def run_subagent(
     @tool("web_search")
     async def web_search_tool(query: str, objective: str = "") -> str:
         """执行多源网络搜索 → 快模型重排 → 并发抓取 → 提取事实、别名与引用 ID。"""
-        nonlocal local_tool_calls
+        nonlocal local_tool_calls, dup_rejects
         if local_tool_calls >= search_cap:
             return json.dumps(
                 {
@@ -444,9 +548,23 @@ async def run_subagent(
                 },
                 ensure_ascii=False,
             )
+        q_sem = _query_semantic_key(query)
+        if seen_queries is not None and q_sem and q_sem in seen_queries:
+            dup_rejects += 1
+            if dup_rejects > 2:
+                return json.dumps(
+                    {"duplicate_query": True, "note": "已连续多次重复搜旧词，请立即停止搜索，直接基于已有证据输出最终 JSON。"},
+                    ensure_ascii=False,
+                )
+            return json.dumps(
+                {"duplicate_query": True, "note": "这组查询词在本道题里已经搜过（仅引号/标点/AND/OR/词序不同），请换新实体、属性或语言重试。"},
+                ensure_ascii=False,
+            )
         ok, reason = budget.check()
         if not ok:
             return json.dumps({"error": f"budget_exhausted:{reason}"}, ensure_ascii=False)
+        if seen_queries is not None and q_sem:
+            seen_queries.add(q_sem)
         budget.consume_tools(1)
         local_tool_calls += 1
         executed_queries.append(str(query or "").strip())
@@ -468,6 +586,7 @@ async def run_subagent(
             seen_urls=seen_urls,
             source_errors_acc=source_errors_acc,
             dead_urls=dead_urls,
+            url_cache=url_cache,
         )
         for cid in cids:
             if cid not in cids_seen:
@@ -482,7 +601,7 @@ async def run_subagent(
     @tool("academic_search")
     async def academic_search_tool(query: str, objective: str = "") -> str:
         """仅在需要学术论文、实验文献、DOI 或预印本时按需调用（检索 Europe PMC + arXiv 官方免费接口）。"""
-        nonlocal local_tool_calls
+        nonlocal local_tool_calls, dup_rejects
         if local_tool_calls >= search_cap:
             return json.dumps(
                 {
@@ -491,9 +610,19 @@ async def run_subagent(
                 },
                 ensure_ascii=False,
             )
+        q_sem = _query_semantic_key(query)
+        acad_key = f"acad::{q_sem}" if q_sem else ""
+        if seen_queries is not None and acad_key and acad_key in seen_queries:
+            dup_rejects += 1
+            return json.dumps(
+                {"duplicate_query": True, "note": "这组学术查询词在本道题里已经搜过，请换新关键词或作者名。"},
+                ensure_ascii=False,
+            )
         ok, reason = budget.check()
         if not ok:
             return json.dumps({"error": f"budget_exhausted:{reason}"}, ensure_ascii=False)
+        if seen_queries is not None and acad_key:
+            seen_queries.add(acad_key)
         budget.consume_tools(1)
         local_tool_calls += 1
         executed_queries.append(str(query or "").strip())
@@ -520,6 +649,7 @@ async def run_subagent(
             seen_urls=seen_urls,
             source_errors_acc=source_errors_acc,
             dead_urls=dead_urls,
+            url_cache=url_cache,
             batch_override=acad_batch,
             source_tag="学术",
         )
@@ -869,6 +999,8 @@ async def verify_hypothesis_item(
     rejected_clues: Optional[list[dict[str, Any]]] = None,
     cancel_event: Optional[asyncio.Event] = None,
     dead_urls: Optional[set[tuple[str, str]]] = None,
+    url_cache: Optional[dict[str, Document]] = None,
+    seen_queries: Optional[set[str]] = None,
 ) -> tuple[HypothesisItem, dict[str, str], dict[str, list[str]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """阶梯式猜测核验（B 组）：前 2 次轻量快查；仅无网络报错仍未决且达最终次时自动升档为深度 verifier。"""
     t0 = time.perf_counter()
@@ -939,6 +1071,8 @@ async def verify_hypothesis_item(
             agent_label_override=agent_label,
             cancel_event=cancel_event,
             dead_urls=dead_urls,
+            url_cache=url_cache,
+            seen_queries=seen_queries,
         )
         verdict = res.verdict or "insufficient"
         conflict_confirmed = bool(extra.get("conflict_confirmed", False))
@@ -952,6 +1086,9 @@ async def verify_hypothesis_item(
         als = dict(res.aliases or {})
         elapsed_ms_override = res.elapsed_ms
     else:
+        q_sem = _query_semantic_key(hint)
+        if seen_queries is not None and q_sem:
+            seen_queries.add(q_sem)
         budget.consume_tools(1)
         ev_json, cids, als = await execute_search_pipeline(
             query=hint,
@@ -971,6 +1108,7 @@ async def verify_hypothesis_item(
             seen_urls=seen_urls,
             source_errors_acc=source_errors_acc,
             dead_urls=dead_urls,
+            url_cache=url_cache,
         )
         out_cids = list(cids)
         try:

@@ -140,7 +140,7 @@ async def rerank_search_results(
 
     ranked.sort(key=lambda x: x.score, reverse=True)
     for idx, item in enumerate(ranked):
-        # 与 Prompt 刻度对齐（0~4 明显无关，5~7 可能提供线索，8~10 高度相关）；保留第 1 名作最低保底防整批归零
-        if idx == 0 or (idx < top_k and item.score >= 5.0):
+        # 与 Prompt 刻度对齐（0~4 明显无关，5~7 可能提供线索，8~10 高度相关）；仅第 1 名 ≥4.0 才保底，剔除 0~3 分纯噪音
+        if (idx == 0 and item.score >= 4.0) or (idx < top_k and item.score >= 5.0):
             item.kept = True
     return ranked

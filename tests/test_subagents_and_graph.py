@@ -1025,3 +1025,157 @@ def test_v089_explorer_limit_and_superseded_by_issues():
         reg,
     )
     assert not closed2 and rem2 == ["某学者在 2007 年之前是否还有更早的发表记录尚未证实"]
+
+
+async def test_v0810_url_cache_empty_shell_and_query_dedup(tmp_path: Path):
+    """v0.8.10: ① Run 级 url_cache（正文 0ms 复用、付费墙跳过重复）；② empty_body 不送 Flash + Top-1≥4.0；③ 查询查重与回执瘦身。"""
+    import json
+    from deepsearch_flow.subagents import _query_semantic_key, execute_search_pipeline, run_subagent
+    from deepsearch_flow.tools.rerank import rerank_search_results
+
+    # ③ 查询查重键：去引号/标点/AND/OR/词序，保留实义词 paper
+    assert _query_semantic_key('"Alpha Beta" Gamma') == _query_semantic_key("Gamma AND alpha beta")
+    assert _query_semantic_key('"Alpha Beta" Gamma') != _query_semantic_key("Gamma alpha beta paper")
+
+    # ② rerank Top-1 仅 ≥4.0 才保底
+    class _LowRerankLLM:
+        def __init__(self, score: float):
+            self.score = score
+
+        async def ainvoke(self, messages):
+            return AIMessage(content=f'[{{"index":1,"page_type":"article","coverage":"single","score":{self.score},"reason":"weak"}}]')
+
+    r_low = await rerank_search_results(
+        _LowRerankLLM(2.0), question="q", objective="o", query="q",
+        results=[SearchResult(title="Noise", url="https://example.com/n", snippet="x", source="fake")],
+    )
+    assert not r_low[0].kept
+    r_four = await rerank_search_results(
+        _LowRerankLLM(4.0), question="q", objective="o", query="q",
+        results=[SearchResult(title="Border", url="https://example.com/b", snippet="x", source="fake")],
+    )
+    assert r_four[0].kept
+
+    # ① + ② 端到端流水线验证
+    fetch_calls = []
+    compress_calls = []
+
+    class _CountingFetcher:
+        async def fetch(self, url, query=None):
+            fetch_calls.append(url)
+            if "paywall" in url:
+                raise RuntimeError("403 forbidden")
+            if "empty" in url:
+                return Document(url=url, title="SPA Shell", content="", fetcher="simple", quality="empty_body")
+            return Document(url=url, title="Full Doc", content="Real body content about alpha beta.", fetcher="simple", quality="ok")
+
+    class _CountingFlash:
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            txt = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            if "搜索结果重排过滤器" in txt:
+                return AIMessage(content='[{"index":1,"page_type":"article","coverage":"both","score":8.5,"reason":"ok"}]')
+            if "严谨的事实提取专家" in txt:
+                compress_calls.append(txt[:80])
+                return AIMessage(content='{"relevant":true,"bullets":["alpha fact"],"aliases":[],"quotes":["Real body content"]}')
+            return AIMessage(content='{"summary":"done","candidates":[],"aliases":{},"citation_ids":["C1"]}')
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="fake", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+        skills_dir=Path(__file__).resolve().parents[1] / "skills",
+    )
+    ws = RunWorkspace(cfg.runs_dir, "v0810_test")
+    em = TraceEmitter(ws.trace_path, "v0810_test")
+    url_cache: dict[str, Document] = {}
+    cits = CitationRegistry()
+    budget = BudgetGuard(cfg.guardrails)
+
+    # Full doc: 第 1 次抓取并压缩；第 2 次换 objective 时 0ms 复用缓存正文（fetch 仅 1 次，compress 2 次）
+    srch_ok = MultiSourceSearcher([_FakeSearcher([SearchResult(title="Full Doc", url="https://example.com/ok", snippet="good snip", source="fake")])])
+    out_json, _, _ = await execute_search_pipeline(
+        query="alpha q1", objective="obj1", question="q", agent_label="explorer:1", parent_span_id="s1",
+        cfg=cfg, searcher=srch_ok, fetcher=_CountingFetcher(), flash_llm=_CountingFlash(),
+        citations=cits, workspace=ws, emitter=em, token_sink=lambda _: None, budget=budget,
+        seen_urls=set(), source_errors_acc={}, url_cache=url_cache,
+    )
+    # ③ 回执瘦身：正常 ok 时不含 elapsed_ms / source_counts
+    parsed = json.loads(out_json)
+    assert "elapsed_ms" not in parsed and "source_counts" not in parsed and "evidence" in parsed
+    await execute_search_pipeline(
+        query="alpha q2", objective="obj2", question="q", agent_label="explorer:2", parent_span_id="s2",
+        cfg=cfg, searcher=srch_ok, fetcher=_CountingFetcher(), flash_llm=_CountingFlash(),
+        citations=cits, workspace=ws, emitter=em, token_sink=lambda _: None, budget=budget,
+        seen_urls=set(), source_errors_acc={}, url_cache=url_cache,
+    )
+    assert fetch_calls.count("https://example.com/ok") == 1
+    assert len(compress_calls) == 2
+
+    # Paywall snippet_only: 第 2 次相同短摘要跳过 HTTP 也跳过 Flash 压缩
+    c_before = len(compress_calls)
+    srch_pw = MultiSourceSearcher([_FakeSearcher([SearchResult(title="PW", url="https://example.com/paywall", snippet="long enough preview snippet text here", source="fake")])])
+    for i in (1, 2):
+        await execute_search_pipeline(
+            query=f"pw q{i}", objective=f"obj{i}", question="q", agent_label=f"explorer:pw{i}", parent_span_id=f"pw{i}",
+            cfg=cfg, searcher=srch_pw, fetcher=_CountingFetcher(), flash_llm=_CountingFlash(),
+            citations=cits, workspace=ws, emitter=em, token_sink=lambda _: None, budget=budget,
+            seen_urls=set(), source_errors_acc={}, url_cache=url_cache,
+        )
+    assert fetch_calls.count("https://example.com/paywall") == 1
+    assert len(compress_calls) - c_before == 1
+
+    # empty_body 且无摘要：绝不调用 Flash compress_document！
+    c_before_e = len(compress_calls)
+    srch_em = MultiSourceSearcher([_FakeSearcher([SearchResult(title="Empty", url="https://example.com/empty", snippet="", source="fake")])])
+    await execute_search_pipeline(
+        query="empty q", objective="o", question="q", agent_label="explorer:e", parent_span_id="e1",
+        cfg=cfg, searcher=srch_em, fetcher=_CountingFetcher(), flash_llm=_CountingFlash(),
+        citations=cits, workspace=ws, emitter=em, token_sink=lambda _: None, budget=budget,
+        seen_urls=set(), source_errors_acc={}, url_cache=url_cache,
+    )
+    assert len(compress_calls) == c_before_e
+
+    # ③ run_subagent 查询查重拦截：同义重复词不扣 budget、不重复调 searcher
+    s_calls = 0
+
+    class _CountSearcher:
+        name = "fake"
+
+        async def search_with_error(self, q):
+            nonlocal s_calls
+            s_calls += 1
+            return [SearchResult(title="T", url="https://example.com/ok", snippet="s", source="fake")], None
+
+    class _DupQueryFlash:
+        def __init__(self):
+            self.n = 0
+
+        def bind_tools(self, tools):
+            return self
+
+        async def ainvoke(self, messages):
+            txt = "\n".join(str(getattr(m, "content", "")) for m in messages)
+            if "搜索结果重排过滤器" in txt:
+                return AIMessage(content='[{"index":1,"page_type":"article","coverage":"both","score":8,"reason":"ok"}]')
+            if "严谨的事实提取专家" in txt:
+                return AIMessage(content='{"relevant":true,"bullets":["b"],"aliases":[],"quotes":["q"]}')
+            self.n += 1
+            if self.n == 1:
+                return AIMessage(content="", tool_calls=[{"id": "q1", "name": "web_search", "args": {"query": '"Alpha Beta" Gamma'}}])
+            if self.n == 2:
+                return AIMessage(content="", tool_calls=[{"id": "q2", "name": "web_search", "args": {"query": "Gamma AND alpha beta"}}])
+            return AIMessage(content='{"summary":"done","candidates":[],"aliases":{},"citation_ids":["C1"]}')
+
+    b2 = BudgetGuard(cfg.guardrails)
+    sq: set[str] = set()
+    res, _ = await run_subagent(
+        task_id="dup_t", agent_type="explorer", instruction="test", context_mode="isolated", focus_entity="",
+        question="q", brief=ResearchBrief(hard_constraints=["c"]), snapshot_summary="", known_aliases={},
+        cfg=cfg, flash_llm=_DupQueryFlash(), searcher=MultiSourceSearcher([_CountSearcher()]),
+        fetcher=_CountingFetcher(), skills=SkillRegistry(cfg.skills_dir), citations=cits,
+        workspace=ws, emitter=em, budget=b2, token_sink=lambda _: None, url_cache=url_cache, seen_queries=sq,
+    )
+    assert s_calls == 1 and b2.tool_calls == 1 and res.tool_calls == 1

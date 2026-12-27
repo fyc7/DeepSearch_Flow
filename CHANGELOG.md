@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.10 (2026-12-27) — 纯底层提效瘦身（零改 Prompt）：Run 级网页缓存 + 空壳直降级/跳过 + 查询查重与回执瘦身
+
+- **① Run 级 `url_cache`**（`graph.py`、`subagents.py`）：单题专属内存字典（代码托管、仅允许低质→高质升级）。已抓全文 0ms 复用（换目标可重新提取），已撞付费墙/失败页跳过重复 HTTP 与重复 Flash 压缩（仅当摘要显著更长才重抓）。
+- **② 空壳页止损与重排保底收紧**（`subagents.py`、`tools/rerank.py`）：`empty_body / short_shell` 绝不送入 Flash 白压缩（有足够摘要则转 `snippet_only` 保底，无摘要则跳过并缓存）；`rerank` 第 1 名保底收紧为 `score >= 4.0`，剔除 `0~3` 分纯噪音。
+- **③ 规范化查询查重与回执瘦身**（`graph.py`、`subagents.py`）：新增 `_query_semantic_key`（仅去引号/标点/`AND`/`OR` 并排序，保留 `paper` 等实义词），跨子代理查重命中直接提示换词且不扣工具额度（单隔间防死循环上限 2 次）；精简子代理工具回执（去掉正常态 `elapsed_ms` / `source_counts` / `empty_reason="ok"`，Trace 日志完整保留）。
+
+---
+
 ## v0.8.9 (2026-12-27) — 选项 A：分角色限流 + `open_issues` `superseded_by` 取代 + 收敛期点杀指引
 
 - **分角色搜索与并发限流（零加预算）**（`config.py`、`middlewares.py`、`subagents.py`、`graph.py`）：`explorer` 默认单次上限 **`5`**（`MAX_SEARCHES_PER_EXPLORER`，受 `max_searches_per_subagent` 约束），`verifier` 保持 **`8`**；单轮默认最多派 **`1` 个 `explorer`**（`MAX_EXPLORERS_PER_ROUND`），避免并发 `2×explorer×8=18t` 一回合吞光预算；`LEAD_SYSTEM` 极简补写“探索期宽搜、强候选收敛期优先 `verifier` 点杀”。
