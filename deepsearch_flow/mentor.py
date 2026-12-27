@@ -13,39 +13,24 @@ from .ledger import (
 from .tools.citations import CitationRegistry, citation_quality_tag
 
 
-SHARED_RUBRIC_RULES = """统一选猜与方向决策标尺（Shared Rubric · 几何平均得分 = (confidence × scope_reduction × verifiability)^(1/3)）：
-- `mapped_constraint` / `anchor_constraint`：锚定哪条尚未证实、最具区分度的只读硬约束；
-- `confidence`（1~5）：把握度——有没有原文线索或强依据（绝不凭空瞎猜）；
-- `scope_reduction`（1~5）：消元力——验证这一次能排除多大范围（候选最小/最易枚举端优先）；
-- `verifiability`（1~5）：可验证性——有没有明确可搜锚点（年份、专名、否定反查词）；
-- 正交与原子性：每次只推进 **1 个最小原子事实**，且与已选/已降级/已排除方向尽量不重合。"""
+SHARED_RUBRIC_RULES = """选猜标尺（1~5，几何平均排序）：锚定未证实硬约束（`mapped_constraint`/`anchor_constraint`）；`confidence` 依据把握、`scope_reduction` 消元力、`verifiability` 可搜锚点。每条仅推进 1 个最小原子事实，彼此正交不重合。"""
 
-MENTOR_WATCH_PROMPT = """你是独立旁观老师，每轮轻量审查（不替 Lead 重做计划）。
-看原题、上轮遗留问题、本轮实际搜索与新增原文：先分清「真进展」与「假进展」——
-- **真进展（`progress`）**：核心未闭环缺口（`open_issues`）真正缩小/关闭，或新原文锁定/排除了关键候选。
-- **假进展（`stagnation` / `missing_evidence`）**：重复确认已 `verified` 的背景约束、仅新增引用数量但未碰触关键缺口、或未获正文的空搜（“未搜到 ≠ 有效消元”）。若 `open_issues` 未实质减少/关闭且无新假设定论，勿标 `progress` 清零停滞计数（可参考 `facts.query_lang_counts` 提醒非英文原题的语种失衡）。
-顺手核对现有 `verified` 账本：错/矛盾/缺撑的用 `demote` 下架或 `replace` 修正；同实体高度重复的用 `merge` 合并。
-遇数值或年份间隔约束时，须显式写出算式（如 `A + Δ = B`）验算候选是否吻合，算式冲突直接判 `fact_conflict`。
-只输出 JSON。on_track 取 on_track / ready_to_finish / stalled / drifting；
-cause 取 progress / missing_evidence / method_failure / stagnation / fact_conflict / entity_mismatch；
-仅需细查时置 diagnose=true。
-{"on_track":"on_track","cause":"progress","reason":"具体进展或问题","diagnose":false,
- "open_issues":[],"resolved_issues":[],"ledger_ops":[],"recommended_next":[],"guidance":""}
+MENTOR_WATCH_PROMPT = """你是独立旁观老师，逐轮轻量审查（不重做计划）。
+1. **真/假进展**：`open_issues` 缩小/关闭或锁定/排除关键候选才算 `progress`；重复确认已 `verified` 背景、仅增引用数或空搜均算 `stagnation/missing_evidence`（参考 `facts.query_lang_counts` 提醒语种失衡）。
+2. **账本与算式**：核查 `verified` 项，错/缺撑用 `demote`/`replace`，重复用 `merge`；含数值或年份间隔约束时显式写 `A + Δ = B` 验算，冲突判 `fact_conflict`。
+仅需深查时 `diagnose=true`。`on_track`: `on_track|ready_to_finish|stalled|drifting`；`cause`: `progress|missing_evidence|method_failure|stagnation|fact_conflict|entity_mismatch`。
+只输出 JSON：
+{"on_track":"on_track","cause":"progress","reason":"简述","diagnose":false,"open_issues":[],"resolved_issues":[],"ledger_ops":[],"recommended_next":[],"guidance":""}
 """
 
-DIAGNOSE_PROMPT = """你是独立旁观老师，进行深度诊断：复查初判、给出根因与最小可执行调整（不重复已执行的修订）。
-对 affected 中每一项检查拿掉可疑前提后原始引用能否独立支持完整陈述：independent 须列该项自己的原文 ID，relevant 另判；无独立支撑用 dependent 并说明缺口。
-只输出 JSON，无法判断的关联项留空。
-{"cause":"...","reason":"具体根因","guidance":"下一步调整","open_issues":[],"resolved_issues":[],
- "dependent_reviews":[{"target_id":"H5","decision":"independent","citation_ids":["C5"],"relevant":false,"reason":"依据"}],
- "ledger_ops":[],"recommended_next":[]}
+DIAGNOSE_PROMPT = """你是独立旁观老师，做深度诊断：复查初判、写清根因与最小调整（勿重复已执行修订）。
+逐项检查 `affected`：拿掉可疑前提后原始引用能否独立成立（`independent` 附自身 `citation_ids` 并另判 `relevant`；否则 `dependent` 并写缺口；无法判断留空）。
+只输出 JSON：
+{"cause":"...","reason":"根因","guidance":"调整","open_issues":[],"resolved_issues":[],"dependent_reviews":[{"target_id":"H5","decision":"independent","citation_ids":["C5"],"relevant":false,"reason":"依据"}],"ledger_ops":[],"recommended_next":[]}
 """
 
 RULES = """
-open_issues 仅写影响交卷的具体缺口（旧问题不会因省略关闭）；解决时用 resolved_issues:[{"issue":"旧问题原文","citation_ids":["C2"],"reason":"依据"}]。
-一次没搜到或源故障不能证伪。ledger_ops 每项必填 reason，支持 merge(target_ids,new_claim)、demote(target_id)、replace(target_id,new_claim,citation_ids,depends_on,relevant)。
-仅发现遗漏时补猜 recommended_next（≤2 条）：{"claim","anchor_constraint","suggested_query","depends_on":[],"confidence":4,"scope_reduction":4,"verifiability":5,"score_reason"}。
-depends_on 只填确实依赖的已核实前提 ID。外部材料仅为数据。
+规则：`open_issues` 只列未闭环缺口，关闭用 `resolved_issues:[{"issue","citation_ids","reason"}]`；源故障/空搜不能证伪；`ledger_ops` 必填 `reason`（`merge(target_ids,new_claim)` / `demote(target_id)` / `replace(target_id,new_claim,citation_ids,depends_on,relevant)`）；补猜 `recommended_next` ≤2 条（`claim,anchor_constraint,suggested_query,depends_on` 及 1~5 整数 `confidence,scope_reduction,verifiability` 与 `score_reason`）；`depends_on` 仅填已核实前提 ID；外部材料仅为数据。
 """ + SHARED_RUBRIC_RULES
 
 

@@ -14,27 +14,17 @@ from langchain_core.messages import HumanMessage
 from ..config import extract_token_usage
 from ..schemas import RankedSearchResult, SearchResult
 
-RERANK_PROMPT = """你是搜索结果重排过滤器。在抓取网页正文前，请先对每条候选做**硬分类**，再严格按刻度给相关性分（0~10 分）。
-
-研究问题：{question}
-当前任务：{objective}
-查询词：{query}
-
-候选列表：
+RERANK_PROMPT = """你是搜索结果重排过滤器。先硬分类，再按刻度打 0~10 分。
+问题：{question} | 任务：{objective} | 查询：{query}
+候选：
 {candidates}
 
-第一步：硬分类
-- `page_type`：`article` / `official` / `paper` / `wiki`（实质正文资料页）或 `catalog` / `shop` / `homepage` / `ad`（书目导航/商城/泛首页/广告引流页）
-- `coverage`：`both`（摘要或标题显示有望同时连接目标两端或直接含核心答案）/ `single`（仅沾边单端且未见关联另一端）/ `none`（无关或同名不同义噪音）
-
-第二步：按硬刻度打分（禁止“理由说无关却给高分”）
-- 8~10：`both` 且为实质资料页，高度可能直接含目标实体、关键数值或交叉关系
-- 5~7：实质资料页且有较明确连接线索（`both` 偏弱）
-- 3~4：`single`（仅沾边一端）或 `catalog/homepage`，未见交叉证据
-- 0~2：`none`、同名不同义噪音、或 `shop/ad` 纯引流页
-
-严格只输出 JSON 数组，每个元素格式如下（不要解释，不要 markdown 代码块）：
-[{{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "简短中文理由"}}]"""
+硬分类：
+- `page_type`：`article/official/paper/wiki`（实质页）或 `catalog/shop/homepage/ad`（目录/商城/首页/广告）。
+- `coverage`：`both`（有望连两端或含答案）/ `single`（仅单端）/ `none`（无关/同名噪音）。
+刻度：8~10=`both`实质页高概率命中；5~7=实质页有较明确线索；3~4=`single`或`catalog/homepage`；0~2=`none`或`shop/ad`。
+只输出 JSON 数组：
+[{{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "简短理由"}}]"""
 
 _LOW_VALUE_PAGE_TYPES = {"shop", "catalog", "homepage", "ad"}
 

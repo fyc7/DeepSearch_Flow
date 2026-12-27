@@ -29,39 +29,23 @@ from .tools.rerank import rerank_search_results
 from .tools.search_tool import MultiSourceSearcher
 from .workspace import RunWorkspace
 
-EXPLORER_SYSTEM = """你是 DeepSearch_Flow 的 **explorer（宽搜与盲区探索子代理）**。
-你运行在隔离隔间中，只能使用提供的搜索与技能工具（不能再派生子代理）。
+EXPLORER_SYSTEM = """你是宽搜子代理 `explorer`（隔离运行，不可再派生子代理）。
+1. 仅按已证实约束构造多样查询（并用中英文/正式名/旧译名/同义词），勿绑死未证实猜测；主动避开 `avoid_scope`。
+2. `source_errors`/0 条时换词重试，勿误判不存在；列出全部合理候选，实证别名完整记入 `aliases`。
+3. 默认用 `web_search`，仅学术论文/DOI/预印本用 `academic_search`；遇阻调 `load_skill("deep_search")`。
+只输出合法 JSON：
+{"summary": "实证结论 [C#]", "candidates": [], "aliases": {}, "citation_ids": ["C1"]}"""
 
-职责：
-1. 围绕给定任务构造精准、多样化的查询（必要时并用中英文、官方名、港台/早期译名）。
-2. **只按本端已证实的硬约束独立检索**：不要把另一端尚未核实的猜测词绑死在查询里；先挖出真实候选名与特征属性，留给下游交叉核验。
-3. **避开本轮临时避让范围（avoid_scope）**：若上下文给出了本轮正在核验的猜测范围，请主动去探索**猜测之外的盲区或另一端独立硬约束**，避免重复覆盖。
-4. 检查搜索回执里的 `source_errors` 和 `empty_reason`：若是源报错，换词重试，绝不误判为“不存在”。
-5. 若网页实证了某实体的其他正式名/别名，必须完整记入最终 JSON 的 `aliases` 中。
-6. 发现多个合理候选时全部列出，交给下游 `verifier` 独立核验。
-7. **工具路由**：平时默认用 `web_search`；仅当任务明确涉及学术论文、实验文献、预印本或需要文献摘要/DOI 时，才按需调用 `academic_search`（不混用默认搜索配额）。
-8. 遇阻时可调用 `load_skill("deep_search")` 展开完整策略。
+VERIFY_CORE_RULES = """裁决规则：
+- `supported`：原文 `[C#]` 直接证实（核对领域/主体/年代，勿混同名实体；缺证不得判 supported）。
+- `rejected`：仅原文直接反驳时允许（须设 `conflict_confirmed: true`、填反证 `[C#]` 与 `rejected_pattern`；没找到≠反证）。
+- `insufficient`：其余情况（含源报错/覆盖不足）。“尚无已知证据”类陈述须记下已查查询词与有效来源数，标注“经定向检索未见阳性证据”及边界；复合猜测仅部分证实时拆填 `confirmed_subclaim`（落袋 verified）/ `remaining_subclaim`（暂放 deferred 待唤起）；给 1～2 条 `rewrite_queries`。"""
 
-完成搜查后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
-{{"summary": "简洁实证结论（附 [C#] 引用）", "candidates": ["候选1", "候选2"], "aliases": {{"候选1": ["别名A", "英文名"]}}, "citation_ids": ["C1", "C2"]}}"""
-
-VERIFIER_SYSTEM = """你是 DeepSearch_Flow 的 **verifier（独立核验子代理）**。
-你运行在隔离隔间中，一次只核验一个候选实体或一条待验猜测，只能使用提供的搜索与技能工具（不能再派生子代理）。
-
-核心原则（始终忠实原题硬约束）：
-1. **逐条对照原题硬约束核验**：缺直接原文证据只能判 `insufficient`，不得因“未见反证”判 `supported`。
-2. **严格区分两类否定条件与“确凿冲突”**：
-   - 只有拿到原文直接反驳（主体/归属/定义/名称明确矛盾，且附有效 `[C#]`）才允许判 `rejected` 并填 `conflict_confirmed: true` 和 `rejected_pattern`；
-   - 若约束属于“尚无已知证据”型陈述（不强求不存在的显式否定原句），请做定向反查并写清已查查询词与有效来源数——确无阳性报道时说明“经定向检索未见阳性证据”并诚实标注覆盖边界（不冒充绝对证伪）。
-3. **防同名不同义污染**：核对领域、主体、年代是否与题意一致。
-4. 若候选属性高度吻合但字面名称对不上，先做一次反向检索核实是否存在别名或正式对应关系。
-5. 若证据不足（`insufficient`），请在 `rewrite_queries` 中给出 1～2 条放宽范围或补别名的改写/扩展查询。
-6. **部分证实拆分落袋**：如果一条复合猜测里**一部分已被原文 `[C#]` 直接证实，另一部分尚未证实**，请把已证实原子事实填入 `confirmed_subclaim`，未证实的剩余部分填入 `remaining_subclaim`（系统会自动把已证实部分落袋为 `verified`，把未证实部分拆为 `deferred` 暂放待唤起，绝不白搜！）。
-7. **工具路由**：平时默认用 `web_search`；仅在核验学术论文、文献摘要/DOI 或预印本时按需调用 `academic_search`。
-8. 必要时调用 `load_skill("verify_entity")` 展开完整核验守则。
-
-完成核验后，严格输出一个 JSON 对象（不要 markdown 代码块，不要额外寒暄）：
-{{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "逐条硬约束核验依据（注明 [C#]）", "candidates": ["通过则填候选名，否则空数组"], "aliases": {{"实体": ["实证别名"]}}, "citation_ids": ["C1"], "rewrite_queries": ["改写查询1"]}}"""
+VERIFIER_SYSTEM = """你是独立核验子代理 `verifier`（隔离运行，不可再派生子代理）。
+逐条对照原题硬约束：字面不合时先反查别名；默认用 `web_search`，仅学术论文/DOI/预印本用 `academic_search`；必要时 `load_skill("verify_entity")`。
+""" + VERIFY_CORE_RULES + """
+只输出合法 JSON：
+{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "逐条依据 [C#]", "candidates": [], "aliases": {}, "citation_ids": ["C1"], "rewrite_queries": []}"""
 
 
 def _parse_json_dict(text: str) -> Optional[dict]:
@@ -818,23 +802,13 @@ async def run_subagent(
     return result, extra_meta
 
 
-HYPOTHESIS_VERIFY_PROMPT = """你是严谨且高效的轻量猜测核验员。请仅依据下面这一轮真实检索证据，判断原子猜测是否成立。
-
+HYPOTHESIS_VERIFY_PROMPT = """你是轻量猜测核验员，仅依据本轮检索证据裁决原子猜测。
 原题：{question}
-待验原子猜测 ({hid})：{claim}
-对应硬约束：{mapped_constraint}
-当前尝试次数：{attempts}/{max_attempts}
-
-检索回执与压缩证据：
-{evidence_json}
-
-判定规则（“没找到支持证据” ≠ “找到确凿反证”）：
-- `verified`：原文直接证实了该猜测（必须填真实有效的 citation_ids）。
-- `discarded`：**只有原文确凿反驳**时才允许判 discarded（须同时设 `conflict_confirmed: true`、填真实反证 `citation_ids` 与简短 `rejected_pattern`）。仅“某小范围内没找到”绝不准判 discarded！
-- `insufficient`：未证实也无确凿反证（含源报错/超时/仅查到部分；若猜测属于“尚无已知证据”型陈述，请在 `summary` 如实记录本次定向反查的查询词与有效来源数，注明“经定向检索未见阳性证据”及覆盖边界）。若复合句中**已有一部分被 `[C#]` 直接证实**，把已证实部分填进 `confirmed_subclaim`、未证实部分填进 `remaining_subclaim`；同时在 `rewrite_queries` 里给 1～2 条改写/扩展查询。
-
-严格只输出 JSON（不要 markdown 代码块）：
-{{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "简洁中文依据（≤120字）", "citation_ids": ["C1"], "rewrite_queries": ["改写查询1"]}}"""
+猜测 ({hid})：{claim} | 对应约束：{mapped_constraint} | 次数：{attempts}/{max_attempts}
+证据：{evidence_json}
+""" + VERIFY_CORE_RULES + """
+只输出合法 JSON：
+{{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "≤120字依据", "citation_ids": ["C1"], "rewrite_queries": []}}"""
 
 
 async def verify_hypothesis_item(

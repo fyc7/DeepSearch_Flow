@@ -14,6 +14,12 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.4 (2026-12-27) — 全量 Prompt 与 Skills 7 批体系化瘦身（统一 `VERIFY_CORE_RULES` + 命名对齐）
+
+- **全量瘦身与去重**（`graph.py`、`mentor.py`、`subagents.py`、`tools/rerank.py`、`skills/*/SKILL.md`）：逐批经用户审阅完成 `MENTOR_ALIGN_PROMPT`、`VERIFIER_SYSTEM`+`HYPOTHESIS_VERIFY_PROMPT`（新增共用常量 `VERIFY_CORE_RULES`）、`SHARED_RUBRIC_RULES`+`BRIEF_PROMPT`、`LEAD_SYSTEM`、`MENTOR_WATCH_PROMPT`+`DIAGNOSE_PROMPT`+`RULES`、两份 `SKILL.md`、`EXPLORER_SYSTEM`+`FINALIZE_PROMPT`+`RERANK_PROMPT` 共 7 组精简重构；统一状态命名 `supported/rejected/insufficient`，修正 `VERIFIER_SYSTEM`/`EXPLORER_SYSTEM` 冗余双大括号，补充 `RULES` 整数类型提示与 `deep_search` 同义词扩展指引。
+
+---
+
 ## v0.8.3 (2026-12-27) — 显式数值/年份间隔算式核对规则
 
 - **通用算式验算**（`mentor.py`、`graph.py`）：在 `MENTOR_WATCH_PROMPT` 与 `MENTOR_ALIGN_PROMPT` 明确要求遇数值或年份间隔约束时显式写出 `A + Δ = B` 算式核对，算式不成立直接判 `fact_conflict` / `aligned: false`（全通用、零单题暗示）。

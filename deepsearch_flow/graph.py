@@ -69,119 +69,76 @@ class FlowState(TypedDict, total=False):
     mentor_last_status: str
 
 
-BRIEF_PROMPT = """你是资深多跳信息检索架构师。请在开查前把原题拆成两部分，**严禁把自己的猜测混进硬约束里**：
-
-1. `hard_constraints`：**只读铁律**，必须忠实保留原题字面表述与**原题语言的关键实体名词**（绝不私自窄化、替换或把原题里多个不同的实体名词合并译成同一个模糊词）。
-2. `entities` & `target_ref`：若原题包含多个实体/对象，用简短槽位逐一保留原词（如 `E1`、`E2`），并在 `target_ref` 写清原题最终疑问词/代词精确回指哪一个槽位的哪项属性。
-3. `hypotheses`：**必须渐进式、原子化！** 严禁一次性把整条多跳链或多个约束全打包进一条猜想里。严格按下列统一标尺挑选 **最多 2 条得分最高且互不重合** 的待验猜测，默认标 `pending`：
+BRIEF_PROMPT = """请把原题拆成只读硬约束、实体槽位与最多 2 条待验猜测（勿把猜测混入硬约束）。
+1. `hard_constraints`：忠实保留原题字面与原语言关键名词（不窄化、不把多个不同实体合并译成一个词）。
+2. `entities` / `target_ref`：用 `E1/E2...` 保留多个原词实体，`target_ref` 写清最终疑问词回指哪个槽位的哪项属性。
+3. `hypotheses`：≤2 条正交原子猜测（默认 `pending`）。
 """ + SHARED_RUBRIC_RULES + """
 
 问题：{question}
-
-严格只输出 JSON 对象（不要 markdown 代码块）：
+只输出合法 JSON：
 {{
-  "core_question": "一句话重述最终要找什么",
-  "answer_format": "短客观答案格式要求",
-  "target_ref": "原题最终提问代词精确回指哪个实体槽位与属性",
-  "entities": [{{"slot": "E1", "orig": "原题中的实体原词", "role": "在题中的作用"}}],
-  "hard_constraints": ["忠实于原题并保留关键原词的硬约束1", "硬约束2"],
-  "hypotheses": [
-    {{"id": "H1", "claim": "高分原子方向1", "mapped_constraint": "对应硬约束", "suggested_query": "建议核验查询词", "confidence": 4, "scope_reduction": 4, "verifiability": 5, "score_reason": "简短打分依据"}},
-    {{"id": "H2", "claim": "与H1正交不重合的高分原子方向2", "mapped_constraint": "对应硬约束", "suggested_query": "建议核验查询词", "confidence": 4, "scope_reduction": 4, "verifiability": 4, "score_reason": "简短打分依据"}}
-  ],
-  "plan_steps": ["2 条互补猜测核验 + 1 条避让猜测的盲区探索", "根据返回结果按同一标尺重新梳理下一轮 2+1"],
-  "done_criteria": ["全部硬约束均有原文引用实证闭合"]
+  "core_question": "最终要找什么",
+  "answer_format": "短客观答案格式",
+  "target_ref": "最终提问回指的槽位与属性",
+  "entities": [{{"slot": "E1", "orig": "原词", "role": "作用"}}],
+  "hard_constraints": ["保留原词的硬约束"],
+  "hypotheses": [{{"id": "H1", "claim": "原子方向", "mapped_constraint": "对应约束", "suggested_query": "查询词", "confidence": 4, "scope_reduction": 4, "verifiability": 5, "score_reason": "依据"}}],
+  "plan_steps": ["2 条核验 + 1 条避让盲区探索"],
+  "done_criteria": ["硬约束均获原文引用闭环"]
 }}"""
 
-LEAD_SYSTEM = """你是 DeepSearch_Flow 的 **Lead Agent（研究总控）**。
-你的目标是用可核验的完整证据链找到**唯一短客观答案**。
-
-核心工作原则（**2 + 1 信息增益节拍**）：
-1. **忠实于只读 `hard_constraints`**：`hypotheses` 核验前严禁作下游前提（`needs_relevance_check=true` 须先补关联证据）；`depends_on` 只填真正依赖的已核实前提 ID。冲突时以最新账本为准。
-2. **每轮「最多 2 条原子猜测（`verify_hypothesis`）+ 1 条盲区探索（`explorer`）」**：
-   - `add_hypothesis` 只推进 **1 个最小原子事实**，按统一 3 维标尺打分（1~5）并自动去重；
-   - 优先核验 `retry_priority=true` 或几何平均分最高且互不重合的最多 2 条（`verify_hypothesis` 不占 `subagent` 配额），并派 1 个 `explorer`（自动避让本轮猜测）从另一端独立约束双向突破。
-3. **子代理（`task`，单轮最多并发 {max_conc} 个）**：`explorer` 宽搜/收集实证别名（解耦未证实前提）；`verifier` 独立核验强候选；`context_mode` 默认 `"isolated"`，背景复杂用 `"snapshot"`。
-4. **交卷门禁**：源报错 0 条须换词重试，不重复搜索 `rejected_clues`；`submit_answer` 必须 **1:1 原样覆盖全部只读 `hard_constraints`** 并附真实 `citation_id`，未闭环会被硬拦截。
+LEAD_SYSTEM = """你是研究总控 `Lead`，目标是凭可核验原文证据链给出唯一短客观答案。
+1. **前提纪律**：仅 `verified` 且 `needs_relevance_check=false` 的项可作前提（`depends_on` 只填直接依赖）；冲突以最新账本为准。
+2. **2+1 节拍**：每轮优先核验 ≤2 条高分/待重试正交猜测（`verify_hypothesis`，不占子代理配额），并派 1 个 `explorer` 独立探索盲区；`add_hypothesis` 一次仅加 1 个原子事实（按 1~5 三维打分）。
+3. **子代理（`task`，并发 ≤{max_conc}）**：`explorer` 宽搜与收集别名；`verifier` 独立核验强候选；默认 `context_mode="isolated"`，复杂时用 `"snapshot"`。
+4. **收口**：源报错/0 条须换词重试，勿重搜 `rejected_clues`；`submit_answer` 须 1:1 覆盖全部 `hard_constraints` 并附真实 `citation_id`。
 
 {skill_index}
 
-=== 只读硬约束（hard_constraints）===
-{constraints_json}
+[硬约束] {constraints_json}
+[猜测账本] {hypotheses_json}
+[已证伪] {rejected_json}
+[摘要] {summary_text}
+[实证别名] {aliases_json}
+[引用索引] {citation_index}{mentor_block}"""
 
-=== 待验猜测表（仅 verified 且与本题相关的事实可作前提；pending 可用 rewrite_queries 重试）===
-{hypotheses_json}
-
-=== 已证伪死胡同清单（rejected_clues：均已确凿冲突，禁止重复搜索）===
-{rejected_json}
-
-=== 阶段摘要（summary_text）===
-{summary_text}
-
-=== 已知实证别名 ===
-{aliases_json}
-
-=== 已登记引用索引 ===
-{citation_index}{mentor_block}"""
-
-MENTOR_ALIGN_PROMPT = """你是站在系统外侧的**独立终审老师**。请在不参考执行者试错辩解的情况下，冷静审查下面这份「待交卷答案」是否**真正回答了原题**、是否存在“伪确认”或推理跳步。
+MENTOR_ALIGN_PROMPT = """你是独立终审老师，仅依据本次提交的引用原文审查答案是否忠实回答原题。
 
 原题：{question}
-期望答案格式：{answer_format}
-只读硬约束清单：
-{constraints_json}
-原题实体槽位与回指提示（若非空，核对时须逐一区分）：
-{entities_hint}
+格式：{answer_format}
+硬约束：{constraints_json}
+实体槽位：{entities_hint}
+待核缺口：{open_issues}
+待审答案：{final_answer}
+待审推理：{rationale}
+核对表：{checklist_json}
+引用原文：{citations_text}
 
-待独立核对的证据缺口：{open_issues}
-如原文可以解答缺口，在 resolved_issues 数组逐项写 {{"issue":"原缺口原文","citation_ids":["C1"],"reason":"对应原文如何解决"}}。
-仍有疑问则列入 issues。仅按本次提交的引用审查，不沿用任何上轮判断。
+审查规则（任一未过则列入 `issues` 并置 `aligned=false`）：
+1. **指代与对齐**：先在 `target_entity` 写出最终疑问词回指的具体实体（多个相近实体须逐一区分），答案必须严格对应它。
+2. **实证与算式**：`verified` 项须由引用原文直接推出（不偷换主语、不缺半句）；含数值或年份间隔约束时须显式写出 `A + Δ = B` 验算，不成立即驳回。
+3. **否定条件**：明确排他条件须有直接反证或完整列表；“尚无已知证据”类条件不强求显式否定句，改核“候选+属性”定向反查与来源覆盖度，并注明边界。
+4. **主干桥接 vs 旁支约束**：通向 `target_entity` 的必经主干缺失必须驳回；不影响唯一性的旁支缺失可标 `unverified` 并说明未闭环。
+5. **缺口关闭**：仅当本次引用直接解答旧缺口时填入 `resolved_issues`（附 `issue / citation_ids / reason`），否则保留在 `issues`。
 
-待交卷答案：{final_answer}
-待交卷推理：{rationale}
-提交的逐条核对表：
-{checklist_json}
+只输出合法 JSON：
+{{"target_entity": "回指实体", "aligned": true, "reason": "≤120字结论", "issues": [], "resolved_issues": [], "guidance": ""}}"""
 
-可用真实引用原文（已按被引用 ID 精确全量回取）：
-{citations_text}
-
-严审 5 条（**只要发现任何一条缺口就放进 `issues` 并把 `aligned` 设为 `false`，绝不“嘴上说有问题、手下给通过”！**）：
-1. **指代消解复述（必填 `target_entity`）**：先明确写出原题最后一句里的疑问词/代词（如“该/这/that/it”）究竟回指前文哪一个具体实体（若原题出现多个同类或相近实体，须逐一区分，严禁混为一谈）！
-2. **答问类型与目标对齐**：最终答案是否严格对应 `target_entity`？若答成背景事实、过程年份、错位实体或错误类别，必须判 `aligned: false`。
-3. **伪确认、实体错位与间隔算式抽查**：有没有某条标 `verified` 的结论，实际上引用原文并没直接推出它（例如偷换主语、只证了一半）？若原题含数值或年份间隔约束，须在 `reason` 或 `issues` 中**显式写出算式（如 `A + Δ = B`）验算**，算式不成立必须判 `aligned: false`！
-4. **否定/排除条件检查（区分两类）**：
-   - **明确排他条件**（如“排除某项/非某类”）：必须有直接反证或核查过的完整列表，绝不能把“没提到”当成“不存在”；
-   - **“尚无已知证据”型条件**：不强求不存在的显式否定原句；须核查是否已围绕“候选 + 属性”执行了足够的定向反查与有效来源覆盖——若确实未见阳性报道，可标注“经定向检索未见阳性证据”并诚实说明覆盖边界。
-5. **主干桥接 vs 旁支约束区分**：若某条 `unverified` 约束是连接原题前提与 `target_entity` 的**必经桥接环节**，严禁轻描淡写为“不影响最终答案”，必须列入 `issues` 并判 `aligned: false`；只有不影响 `target_entity` 唯一性的独立旁支约束缺口，才可在说明其为旁支未闭环后诚实标 `unverified`（严禁编造证据）。
-
-严格只输出 JSON（不要 markdown 代码块）：
-{{"target_entity": "原题最终提问代词精确回指的实体说明", "aligned": true, "reason": "简短结论（≤120字）", "issues": [], "resolved_issues": [], "guidance": ""}}"""
-
-FINALIZE_PROMPT = """当前搜索已收口（可能因预算熔断）。请严格基于已有真实证据给出总结，**严禁猜测编造或强行把不匹配的实体/约束凑成因果关系**！
-
-问题：{question}
-答案格式：{answer_format}
-原题硬约束清单：{constraints_json}
-猜测核验状态（仅 verified 且 needs_relevance_check=false 可作本题前提）：{hypotheses_json}
-阶段摘要：{summary_text}
-子代理结果汇总：{subagent_summary}
-可用引用清单：
-{citations_text}
+FINALIZE_PROMPT = """搜索已收口，请仅基于真实证据总结（严禁编造或强凑因果）。
+原题：{question} | 格式：{answer_format}
+硬约束：{constraints_json}
+猜测状态（仅 verified 且 needs_relevance_check=false 可作前提）：{hypotheses_json}
+摘要：{summary_text}
+子代理汇总：{subagent_summary}
+引用清单：{citations_text}
 
 规则：
-1) **原样逐条**填写 `constraint_checklist`，必须 1:1 完整覆盖上方「原题硬约束清单」的每一条（严禁删减、合并或改写）！只有能在上方引用清单中找到直接原文支撑的硬约束才能标 `"verified"` 并填入真实 `citation_id`；缺少直接证据的一律老实标 `"unverified"`，严禁硬凑！
-2) `final_answer` 给出当前最符合已证实约束的极简短答案（若证据严重不足可留空）。
-3) `rationale` 明确分开说明“已证实的部分”与“尚未闭环的缺口”。
-严格只输出 JSON：
-{{
-  "final_answer": "...",
-  "rationale": "...",
-  "citation_ids": ["C1"],
-  "constraint_checklist": [
-    {{"constraint": "硬约束1", "status": "verified", "evidence": "依据", "citation_id": "C1"}},
-    {{"constraint": "硬约束2", "status": "unverified", "evidence": "缺少直接原文证据", "citation_id": ""}}
-  ]
-}}"""
+1. `constraint_checklist` 须 1:1 原样覆盖全部硬约束；有直接原文支撑才标 `verified` 并填 `citation_id`，否则 `unverified`。
+2. `final_answer` 给出极简短答案（证据严重不足可留空）。
+3. `rationale` 分开写“已证实”与“未闭环缺口”。
+只输出合法 JSON：
+{{"final_answer": "", "rationale": "", "citation_ids": ["C1"], "constraint_checklist": [{{"constraint": "原硬约束", "status": "verified|unverified", "evidence": "依据", "citation_id": "C1"}}]}}"""
 
 
 def _parse_json_dict(raw: str) -> Optional[dict]:
