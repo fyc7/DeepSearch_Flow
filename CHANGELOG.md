@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.7.12 (2026-12-27) — 解绑重排摘要截断 + `compress_document` 6000 字直通与超长分块重排
+
+- **保留原始搜索摘要供 `snippet_fallback` 使用**（`tools/rerank.py`、`subagents.py`）：重排打分 Prompt 仍只喂前 `500` 字省 Token，但 `RankedSearchResult.snippet` 不再原地截断为 `[:550]`，改由写入 `rerank` Trace 事件时单独截短展示，杜绝 `403` 降级保底只剩残缺片段。
+- **`compress_max_doc_chars` 放宽至 `6,000` 字**（`config.py`、`tools/compress.py`）：中等长度（`≤ 6,000` 字）直接 **1 次**全量压缩提取，零额外调用。
+- **超长文档（`> 6,000` 字）改为「分块 → 轻量 Flash 块重排 → 选 Top-K 按原序拼接 → 压缩」**（`tools/compress.py`）：避免旧版 `content[:3200]` 或偏向开头的词频截断丢掉末尾结论；块重排解析失败时自动回退“保留首尾（`[...中段略...]`）”。
+
+---
+
 ## v0.7.11 (2026-12-27) — 去除终审指代提示中的题型暗示，登记通用待办
 
 - **终审 Prompt 通用化**（`graph.py`）：将 `MENTOR_ALIGN_PROMPT` 第 1 条中易联想到特定题型的示例（“两篇不同文章或两本不同刊物”）改为通用表述（“若原题出现多个同类或相近实体，须逐一区分，严禁混为一谈”）。全仓 `deepsearch_flow/` 与 `skills/` 排查无其他同类示例。

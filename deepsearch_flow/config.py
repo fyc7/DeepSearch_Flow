@@ -75,7 +75,7 @@ class RetrievalConfig:
     fetch_query_topk: int = 4
     fetch_query_chunk_size: int = 800
     fetch_query_chunk_overlap: int = 120
-    compress_max_doc_chars: int = 3200
+    compress_max_doc_chars: int = 6000
     jina_base_url: str = "https://r.jina.ai/"
     jina_api_key: str = ""
     hyp_escalate_to_verifier: bool = False
@@ -146,7 +146,7 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
         fetch_query_topk=max(1, _env_int("FETCH_QUERY_TOPK", 4)),
         fetch_query_chunk_size=max(200, _env_int("FETCH_QUERY_CHUNK_SIZE", 800)),
         fetch_query_chunk_overlap=max(0, _env_int("FETCH_QUERY_CHUNK_OVERLAP", 120)),
-        compress_max_doc_chars=max(1000, _env_int("COMPRESS_MAX_DOC_CHARS", 3200)),
+        compress_max_doc_chars=max(1000, _env_int("COMPRESS_MAX_DOC_CHARS", 6000)),
         jina_base_url=_env("JINA_READER_BASE_URL", "https://r.jina.ai/"),
         jina_api_key=_env("JINA_API_KEY", ""),
         hyp_escalate_to_verifier=_env_bool("HYP_ESCALATE_TO_VERIFIER", False),

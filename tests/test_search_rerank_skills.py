@@ -539,3 +539,109 @@ async def test_v0710_fetch_ok_event_provenance_and_pdf_rank_before_truncate(tmp_
     assert pdf_doc.title == "Demo Report" and pdf_doc.fetcher == "simple_pdf"
     assert "needle_keyword" in pdf_doc.content and "[第12页]" in pdf_doc.content
     assert len(pdf_doc.content) <= 520
+
+
+async def test_v0712_full_snippet_preserved_and_chunk_rerank_compress(tmp_path: Path):
+    import json
+
+    from deepsearch_flow.config import FlowConfig, ModelSpec
+    from deepsearch_flow.events import TraceEmitter
+    from deepsearch_flow.middlewares import BudgetGuard
+    from deepsearch_flow.schemas import Document
+    from deepsearch_flow.subagents import execute_search_pipeline
+    from deepsearch_flow.tools.compress import compress_document
+
+    # 1) rerank_search_results 保留完整 snippet；Trace 事件中单独截断到 <=550
+    long_snip = ("Intro background text. " * 190) + " TARGET_LATE_TOKEN=4400 " + ("Tail note. " * 90)
+    assert len(long_snip) > 5000
+
+    compress_seen: list[str] = []
+
+    class _FakeFlash:
+        async def ainvoke(self, messages):
+            txt = str(messages[0].content)
+            if "重排过滤器" in txt:
+                return AIMessage(content='[{"index": 1, "page_type": "paper", "coverage": "both", "score": 8, "reason": "ok"}]')
+            if "超长文档分块重排器" in txt:
+                # 模拟选中包含 TARGET_LATE_TOKEN 的分块
+                for line in txt.splitlines():
+                    if "TARGET_LATE_TOKEN" in line and line.startswith("["):
+                        idx = int(line[1 : line.index("]")])
+                        return AIMessage(content=f"[{idx}, 0]")
+                return AIMessage(content="[0]")
+            compress_seen.append(txt)
+            return AIMessage(content='{"relevant": true, "bullets": ["found"], "aliases": [], "quotes": ["TARGET_LATE_TOKEN=4400"]}')
+
+    class _FailFetcher:
+        async def fetch(self, url, query=None):
+            raise RuntimeError("HTTP 403 Forbidden")
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+    )
+    assert cfg.retrieval.compress_max_doc_chars == 6000
+    ws = RunWorkspace(cfg.runs_dir, "snip_keep_test")
+    em = TraceEmitter(ws.trace_path, "snip_keep_test")
+    await execute_search_pipeline(
+        query="alpha target", objective="obj", question="Q", agent_label="explorer:1", parent_span_id="p1",
+        cfg=cfg,
+        searcher=MultiSourceSearcher([_StubSource("exa", [SearchResult(title="Paper", url="https://paper.example/1", snippet=long_snip, source="exa")])]),
+        fetcher=_FailFetcher(), flash_llm=_FakeFlash(), citations=CitationRegistry(), workspace=ws, emitter=em,
+        token_sink=lambda _: None, budget=BudgetGuard(cfg.guardrails), seen_urls=set(), source_errors_acc={},
+    )
+    evts = [json.loads(line) for line in ws.trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rr_evt = [e for e in evts if e["type"] == "rerank"][0]
+    assert len(rr_evt["data"]["ranked"][0]["snippet"]) <= 550
+    assert len(compress_seen) == 1 and "TARGET_LATE_TOKEN=4400" in compress_seen[0]
+
+    # 2) 超 6000 字长文档触发「分块 → Flash 块重排 → 选 Top-K → 按原序压缩」
+    call_log: list[str] = []
+
+    class _ChunkFlash:
+        async def ainvoke(self, messages):
+            txt = str(messages[0].content)
+            if "超长文档分块重排器" in txt:
+                call_log.append("chunk_rerank")
+                for line in txt.splitlines():
+                    if "LATE_RESULT_MARKER" in line and line.startswith("["):
+                        idx = int(line[1 : line.index("]")])
+                        return AIMessage(content=f"[{idx}, 0]")
+                return AIMessage(content="[0]")
+            call_log.append("compress")
+            assert "LATE_RESULT_MARKER" in txt
+            assert txt.index("HEAD_INTRO_MARKER") < txt.index("LATE_RESULT_MARKER")
+            return AIMessage(content='{"relevant": true, "bullets": ["late"], "aliases": [], "quotes": ["LATE_RESULT_MARKER"]}')
+
+    huge_doc = "HEAD_INTRO_MARKER " + ("Setup filler text. " * 320) + " LATE_RESULT_MARKER key finding " + ("Closing text. " * 120)
+    assert len(huge_doc) > 6000
+    ev = await compress_document(
+        _ChunkFlash(),
+        question="Q",
+        objective="obj",
+        doc=Document(url="https://long.example/p", title="Long", content=huge_doc, fetcher="simple", quality="ok"),
+        max_doc_chars=6000,
+    )
+    assert ev.relevant is True and call_log == ["chunk_rerank", "compress"]
+
+    # 3) 块重排异常时回退「保留首尾」（不盲砍结尾）
+    seen_fb: list[str] = []
+
+    class _BrokenRerankFlash:
+        async def ainvoke(self, messages):
+            txt = str(messages[0].content)
+            if "超长文档分块重排器" in txt:
+                return AIMessage(content="not json")
+            seen_fb.append(txt)
+            return AIMessage(content='{"relevant": true, "bullets": ["ok"], "aliases": [], "quotes": ["TAIL_MARKER"]}')
+
+    ht_doc = "HEAD_MARKER " + ("Middle noise. " * 500) + " TAIL_MARKER"
+    await compress_document(
+        _BrokenRerankFlash(),
+        question="Q",
+        objective="obj",
+        doc=Document(url="https://long.example/fb", title="FB", content=ht_doc, fetcher="simple", quality="ok"),
+        max_doc_chars=6000,
+    )
+    assert seen_fb and "HEAD_MARKER" in seen_fb[0] and "TAIL_MARKER" in seen_fb[0]

@@ -138,7 +138,7 @@ async def rerank_search_results(
             RankedSearchResult(
                 title=r.title,
                 url=r.url,
-                snippet=(r.snippet or "")[:550],
+                snippet=(r.snippet or ""),
                 source=r.source,
                 page_type=pt,
                 coverage=cov,

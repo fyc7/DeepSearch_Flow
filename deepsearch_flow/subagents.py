@@ -178,7 +178,12 @@ async def execute_search_pipeline(
         title=f"重排: {sum(1 for x in ranked if x.kept)}/{len(ranked)} 页通过抓取阈值" + (f"（跳过 {skipped_dead} 已知无关）" if skipped_dead else ""),
         status="ok",
         elapsed_ms=int((time.perf_counter() - t_rr) * 1000),
-        data={"query": query, "objective": objective, "skipped_dead": skipped_dead, "ranked": [r.model_dump() for r in ranked]},
+        data={
+            "query": query,
+            "objective": objective,
+            "skipped_dead": skipped_dead,
+            "ranked": [{**r.model_dump(), "snippet": (r.snippet or "")[:550]} for r in ranked],
+        },
     )
 
     to_fetch = []

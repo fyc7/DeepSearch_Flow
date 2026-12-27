@@ -53,13 +53,120 @@ def _parse_json_obj(raw: str) -> Optional[dict]:
         return None
 
 
+CHUNK_RERANK_PROMPT = """你是超长文档分块重排器。下面是同一文档切出的多个文本块（常规超长文档为整块全文，极大文档为首尾预览），请挑出**最可能包含实质证据**的最多 {top_k} 个块编号（0-indexed）。
+
+原始问题：{question}
+当前任务：{objective}
+
+挑选标准（严禁盲目偏爱开头背景段）：
+- 优先选含具体实验结果、名单/表格、关键年份/数值、直接或否定性证据的块；
+- 仅泛泛介绍背景或重复标题词的块排后面。
+
+分块列表：
+{chunks}
+
+严格只输出 JSON 数组（按相关性从高到低，不要解释，不要 markdown 代码块）：
+[3, 7]"""
+
+
+def _split_doc_chunks(text: str, chunk_size: int = 1200, overlap: int = 150) -> list[str]:
+    step = max(200, chunk_size - overlap)
+    out: list[str] = []
+    for i in range(0, len(text), step):
+        out.append(text[i : i + chunk_size])
+        if i + chunk_size >= len(text):
+            break
+    return out
+
+
+def _head_tail_fallback(content: str, max_doc_chars: int) -> str:
+    marker = "\n\n[...中段略...]\n\n"
+    usable = max(200, max_doc_chars - len(marker))
+    half = usable // 2
+    return f"{content[:half]}{marker}{content[-half:]}"
+
+
+def _parse_index_array(raw: str, max_idx: int) -> list[int]:
+    cleaned = (raw or "").strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    candidates = [cleaned]
+    m = re.search(r"\[[^\]]*\]", cleaned, flags=re.DOTALL)
+    if m:
+        candidates.append(m.group(0))
+    for cand in candidates:
+        try:
+            arr = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(arr, list):
+            out: list[int] = []
+            for item in arr:
+                try:
+                    idx = int(item)
+                except Exception:
+                    continue
+                if 0 <= idx < max_idx and idx not in out:
+                    out.append(idx)
+            if out:
+                return out
+    return []
+
+
+async def _select_top_chunks(
+    flash_llm: Any,
+    *,
+    question: str,
+    objective: str,
+    content: str,
+    max_doc_chars: int,
+    timeout_s: float,
+    token_sink: Optional[Any],
+) -> str:
+    chunks = _split_doc_chunks(content, chunk_size=1000, overlap=120)
+    if len(chunks) <= 2:
+        return _head_tail_fallback(content, max_doc_chars)
+    max_listed = 20
+    need_trim = len(chunks) > max_listed
+    if need_trim:
+        step = (len(chunks) - 1) / (max_listed - 1)
+        sampled_indices = list(dict.fromkeys(round(i * step) for i in range(max_listed)))
+        chunks = [chunks[i] for i in sampled_indices]
+    top_k = max(2, min(len(chunks), max_doc_chars // 1000))
+    previews: list[str] = []
+    for idx, ch in enumerate(chunks):
+        flat = ch.replace("\n", " ").strip()
+        # 常规超长文档（≤~18k字）保留整块全文防“块内中段盲区”；仅极大文档做首尾 500 字预览
+        pv = flat if (not need_trim or len(flat) <= 1000) else f"{flat[:500]} ... {flat[-500:]}"
+        previews.append(f"[{idx}] {pv}")
+    prompt = CHUNK_RERANK_PROMPT.format(
+        top_k=top_k,
+        question=question,
+        objective=objective,
+        chunks="\n".join(previews),
+    )
+    try:
+        resp = await asyncio.wait_for(flash_llm.ainvoke([HumanMessage(content=prompt)]), timeout=timeout_s)
+        if token_sink is not None:
+            token_sink(extract_token_usage(resp))
+        raw = str(getattr(resp, "content", "") or "").strip()
+        picked = _parse_index_array(raw, len(chunks))[:top_k]
+    except Exception:
+        picked = []
+    if not picked:
+        return _head_tail_fallback(content, max_doc_chars)
+    # 按原文顺序拼接，保证因果语境连贯
+    joined = "\n\n...\n\n".join(chunks[i].strip() for i in sorted(picked))
+    return joined[:max_doc_chars]
+
+
 async def compress_document(
     flash_llm: Any,
     *,
     question: str,
     objective: str,
     doc: Document,
-    max_doc_chars: int = 3200,
+    max_doc_chars: int = 6000,
     timeout_s: float = 35.0,
     token_sink: Optional[Any] = None,
 ) -> CompressedEvidence:
@@ -67,7 +174,15 @@ async def compress_document(
     if not content:
         return CompressedEvidence(url=doc.url, title=doc.title, relevant=False)
     if len(content) > max_doc_chars:
-        content = content[:max_doc_chars]
+        content = await _select_top_chunks(
+            flash_llm,
+            question=question,
+            objective=objective,
+            content=content,
+            max_doc_chars=max_doc_chars,
+            timeout_s=timeout_s,
+            token_sink=token_sink,
+        )
 
     quality_note = (
         "\n【来源质量提示】：正文抓取失败，下方仅是搜索引擎预览摘要（snippet_only，未读全文）。"
