@@ -237,6 +237,21 @@ def register_hypothesis(
     for existing in items:
         if _claim_key(existing.get("claim", "")) == ck:
             return None, f"与已有猜测 {existing.get('id')} 重复，跳过新增"
+    # v0.8.2: 拦截已经被老师 replace / merge 改写掉的历史旧表述，避免换皮绕过去重白验一轮
+    for rec in history or []:
+        op_name = str(rec.get("op") or "").lower()
+        if op_name not in ("replace", "merge"):
+            continue
+        target_lbl = str(rec.get("kept_id") or rec.get("target_id") or ("/".join(rec.get("target_ids") or []))).strip()
+        old_claims: list[str] = []
+        if rec.get("old_claim"):
+            old_claims.append(str(rec["old_claim"]))
+        for b in (rec.get("before") or []):
+            if isinstance(b, dict) and b.get("claim"):
+                old_claims.append(str(b["claim"]))
+        if any(_claim_key(oc) == ck for oc in old_claims if oc):
+            verb = "合并" if op_name == "merge" else "改写"
+            return None, f"该表述此前已被{verb}为 {target_lbl or '新条目'}，请勿重复提交"
     clean_query = clean(suggested_query, 180)
     qk = _claim_key(clean_query)
     for r in rejected:

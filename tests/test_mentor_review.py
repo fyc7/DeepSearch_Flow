@@ -258,3 +258,21 @@ async def test_v080_streak_hold_when_open_issues_do_not_shrink():
     )
     assert rec["streak"] == 1 and len(rec["open_issues"]) == 2
     assert rec["facts"]["query_lang_counts"] == {"zh": 1, "en": 3}
+
+
+def test_v082_register_hypothesis_blocks_replaced_old_claim():
+    items = [dict(fact(1), claim="更正后的部分满足陈述")]
+    history = [
+        {
+            "round": 5,
+            "op": "replace",
+            "target_id": "H1",
+            "old_claim": "容易误导的原旧表述 X",
+            "before": [{"id": "H1", "claim": "容易误导的原旧表述 X"}],
+        }
+    ]
+    item, err = register_hypothesis(
+        items=items, rejected=[], history=history,
+        claim="容易误导的原旧表述 X", mapped_constraint="条件", suggested_query="q", proposed_by="lead",
+    )
+    assert item is None and "改写" in err and len(items) == 1

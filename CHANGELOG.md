@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.2 (2026-12-27) — 修复 `brief_plan` 静默空跑与 `replace/merge` 旧表述重复入账
+
+- **`brief_plan` 重试与保底**（`graph.py`）：若 `hard_constraints` 解析为空，自动带格式纠正提示重试 1 次；仍为空则以 `[question]` 保底并标 `warn`，杜绝 `0 条铁律 / 0 条待验猜测` 静默空跑假 `completed`（`v0.8.1` `Q11` 根因）。
+- **历史旧表述去重拦截**（`ledger.py`）：`register_hypothesis()` 同步校验 `history`（`revision_log`）中被 `replace / merge` 改写掉的 `old_claim` 与 `before[*]["claim"]`，防止同一句话被重复提交绕过去重白验一轮（`v0.8.1` `Q7` `H5/H6 → H7/H8` 根因）。
+
+---
+
 ## v0.8.1 (2026-12-27) — 修复 `query_lang_counts` 真实查询统计 + 单隔间搜索次数护栏
 
 - **真实查询语种统计**（`schemas.py`、`subagents.py`、`graph.py`）：`SubagentResult` 新增 `executed_queries` 字段记录子代理真实发出的 `web_search / academic_search` 查询；`graph.py` 改为按真实子代理查询与核验查询统计 `query_lang_counts` 与 `facts["queries"]`，修复此前误统计 `Lead` 外层中文 `instruction` 的 Bug。

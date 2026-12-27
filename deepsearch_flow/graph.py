@@ -670,6 +670,23 @@ def build_flow_runtime(
         _add_tokens(extract_token_usage(resp))
         raw = str(getattr(resp, "content", "") or "")
         parsed = _parse_json_dict(raw) or {}
+        hard_constraints = [str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()]
+        brief_fallback = False
+        if not hard_constraints:
+            # v0.8.2: 简报 JSON 解析失败时自动重试 1 次，仍失败以原题保底，严禁 0 条铁律静默空跑
+            retry_prompt = (
+                BRIEF_PROMPT.format(question=question)
+                + "\n\n【格式纠正】：你上一次输出未成功解析出合法 JSON 或 hard_constraints 为空。"
+                "请严格只输出一个完整合法的 JSON 对象（不要注释、不要多余文字或代码块），确保 hard_constraints 非空。"
+            )
+            resp_retry = await lead_llm.ainvoke([HumanMessage(content=retry_prompt)])
+            _add_tokens(extract_token_usage(resp_retry))
+            raw_retry = str(getattr(resp_retry, "content", "") or "")
+            parsed = _parse_json_dict(raw_retry) or {}
+            hard_constraints = [str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()]
+            if not hard_constraints:
+                hard_constraints = [question.strip()] if question.strip() else ["忠实回答原题"]
+                brief_fallback = True
 
         hyps: list[HypothesisItem] = []
         for idx, item in enumerate((parsed.get("hypotheses") or [])[:2], start=1):
@@ -709,7 +726,7 @@ def build_flow_runtime(
             answer_format=str(parsed.get("answer_format") or "短客观答案"),
             target_ref=str(parsed.get("target_ref") or "").strip()[:240],
             entities=norm_entities,
-            hard_constraints=[str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()],
+            hard_constraints=hard_constraints,
             hypotheses=hyps,
             plan_steps=[str(x).strip() for x in (parsed.get("plan_steps") or []) if str(x).strip()],
             done_criteria=[str(x).strip() for x in (parsed.get("done_criteria") or []) if str(x).strip()],
@@ -732,8 +749,8 @@ def build_flow_runtime(
             "node_end",
             span_id="brief_plan",
             agent="lead",
-            title=f"简报完成 · {len(brief.hard_constraints)} 条铁律 / {len(hyps)} 条待验猜测",
-            status="ok",
+            title=f"简报完成 · {len(brief.hard_constraints)} 条铁律 / {len(hyps)} 条待验猜测" + ("（解析回退原题保底）" if brief_fallback else ""),
+            status="warn" if brief_fallback else "ok",
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             data=brief.model_dump(),
         )

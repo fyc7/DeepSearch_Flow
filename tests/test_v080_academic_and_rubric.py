@@ -290,3 +290,57 @@ async def test_v081_subagent_search_cap_and_executed_queries(tmp_path: Path):
     # 单隔间只允许真实执行 2 次搜索，且 executed_queries 精准记录英文原词而非中文指令
     assert res.tool_calls == 2 and budget.tool_calls == 2
     assert res.executed_queries == ["english query 1", "english query 2"]
+
+
+async def test_v082_brief_plan_retries_and_falls_back_nonempty(tmp_path: Path):
+    from langchain_core.messages import AIMessage
+
+    from deepsearch_flow.config import GuardrailConfig
+    from deepsearch_flow.runner import execute_run
+    from deepsearch_flow.schemas import SearchBatch
+    from deepsearch_flow.tools.fetch_tool import SimpleFetcher
+
+    calls = 0
+
+    class _BadBriefThenStopLead:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, messages):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                # 连续两次输出畸形 JSON，验证 brief_plan 重试 1 次并以原题保底（绝不产出 0 条铁律）
+                return AIMessage(content="not valid json {{{")
+            return AIMessage(content="", tool_calls=[])
+
+    class _EmptyFlash:
+        async def ainvoke(self, messages):
+            return AIMessage(content='{"final_answer":"","rationale":"无证据","citation_ids":[],"constraint_checklist":[]}')
+
+    class _StubSearcher:
+        async def search_batch(self, query, workspace=None, use_cache=True):
+            return SearchBatch(query=query, results=[], empty_reason="no_results")
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        guardrails=GuardrailConfig(max_total_steps=4, max_total_tool_calls=10),
+        runs_dir=tmp_path / "runs",
+    )
+    summary = await execute_run(
+        cfg=cfg,
+        question="验证保底硬约束的原题",
+        question_id="QT82",
+        ground_truth="x",
+        run_id="brief_fallback_test",
+        lead_llm=_BadBriefThenStopLead(),
+        flash_llm=_EmptyFlash(),
+        mentor_llm=_EmptyFlash(),
+        searcher=_StubSearcher(),
+        fetcher=SimpleFetcher(cfg.retrieval),
+    )
+    evts = [json.loads(l) for l in (cfg.runs_dir / "brief_fallback_test/workspace/trace.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    bp = [e for e in evts if e["type"] == "node_end" and e.get("span_id") == "brief_plan"][0]
+    assert bp["status"] == "warn" and bp["data"]["hard_constraints"] == ["验证保底硬约束的原题"]
+    assert calls >= 3 and summary.chain_complete is False
