@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.1 (2026-12-27) — 修复 `query_lang_counts` 真实查询统计 + 单隔间搜索次数护栏
+
+- **真实查询语种统计**（`schemas.py`、`subagents.py`、`graph.py`）：`SubagentResult` 新增 `executed_queries` 字段记录子代理真实发出的 `web_search / academic_search` 查询；`graph.py` 改为按真实子代理查询与核验查询统计 `query_lang_counts` 与 `facts["queries"]`，修复此前误统计 `Lead` 外层中文 `instruction` 的 Bug。
+- **单隔间搜索上限护栏**（`config.py`、`subagents.py`）：`GuardrailConfig` 新增 `max_searches_per_subagent = 8`（支持环境变量 `MAX_SEARCHES_PER_SUBAGENT`），单隔间达上限即停手交回 `Lead / Mentor` 复盘，避免单个 `explorer` 一口气烧掉半场预算。
+
+---
+
 ## v0.8.0 (2026-12-27) — 落地 A+B 组 6 项通用升级（实体槽位、主干/旁支、B 类否定标尺、收紧 streak、官方学术 API 与语种平衡）
 
 - **A1 · 拆题保留原语言实体槽位与回指**（`schemas.py`、`graph.py`、`subagents.py`）：`ResearchBrief` 新增 `target_ref` / `entities`（兼容旧断点）；`BRIEF_PROMPT` 禁止把原题多个不同实体词合并译成同一个模糊词，并向下游 `Lead` / 子代理 / `final_align` 透传原语言槽位。

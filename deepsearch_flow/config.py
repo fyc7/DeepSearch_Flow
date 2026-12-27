@@ -53,6 +53,7 @@ class ModelSpec:
 @dataclass(frozen=True)
 class GuardrailConfig:
     max_subagent_concurrency: int = 3
+    max_searches_per_subagent: int = 8
     subagent_timeout_s: float = 180.0
     max_total_steps: int = 18
     max_total_tool_calls: int = 45
@@ -126,6 +127,7 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
     )
     guardrails = GuardrailConfig(
         max_subagent_concurrency=max(1, _env_int("MAX_SUBAGENT_CONCURRENCY", 3)),
+        max_searches_per_subagent=max(1, _env_int("MAX_SEARCHES_PER_SUBAGENT", 8)),
         subagent_timeout_s=max(10.0, _env_float("SUBAGENT_TIMEOUT_S", 180.0)),
         max_total_steps=max(4, _env_int("MAX_TOTAL_STEPS", 18)),
         max_total_tool_calls=max(4, _env_int("MAX_TOTAL_TOOL_CALLS", 45)),

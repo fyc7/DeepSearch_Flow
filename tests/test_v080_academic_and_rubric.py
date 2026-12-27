@@ -221,3 +221,72 @@ async def test_search_academic_and_batch_override_pipeline(tmp_path: Path, monke
     evts = [json.loads(l) for l in ws.trace_path.read_text(encoding="utf-8").splitlines() if l.strip()]
     sb = [e for e in evts if e["type"] == "search_batch"][0]
     assert sb["data"]["academic_only"] is True and sb["title"].startswith("[学术]")
+
+
+async def test_v081_subagent_search_cap_and_executed_queries(tmp_path: Path):
+    from langchain_core.messages import AIMessage
+
+    from deepsearch_flow.config import GuardrailConfig
+    from deepsearch_flow.schemas import SearchBatch, SearchResult
+    from deepsearch_flow.skills import SkillRegistry
+    from deepsearch_flow.subagents import run_subagent
+
+    turn_idx = 0
+
+    class _RunawayFlash:
+        def bind_tools(self, _tools):
+            return self
+
+        async def ainvoke(self, messages):
+            nonlocal turn_idx
+            turn_idx += 1
+            if turn_idx == 1:
+                # 单轮企图并发派发 5 个英文查询，但单隔间上限为 2
+                tcs = [
+                    {"id": f"tc_{i}", "name": "web_search", "args": {"query": f"english query {i}"}}
+                    for i in range(1, 6)
+                ]
+                return AIMessage(content="", tool_calls=tcs)
+            return AIMessage(content='{"summary": "done", "candidates": ["C"], "aliases": {}, "citation_ids": []}')
+
+    class _StubSearcher:
+        async def search_batch(self, query, workspace=None, use_cache=True):
+            return SearchBatch(query=query, results=[], empty_reason="no_results")
+
+    class _StubFetcher:
+        async def fetch(self, url, query=None):
+            raise RuntimeError("unused")
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        guardrails=GuardrailConfig(max_searches_per_subagent=2, max_total_tool_calls=45),
+        runs_dir=tmp_path / "runs",
+    )
+    ws = RunWorkspace(cfg.runs_dir, "cap_test")
+    em = TraceEmitter(ws.trace_path, "cap_test")
+    budget = BudgetGuard(cfg.guardrails)
+    res, _ = await run_subagent(
+        task_id="r1_s1_exp",
+        agent_type="explorer",
+        instruction="中文任务指令：请用中英文并行检索",
+        context_mode="isolated",
+        focus_entity="",
+        question="一个中文问题",
+        brief=ResearchBrief(core_question="Q", hard_constraints=["c1"]),
+        snapshot_summary="",
+        known_aliases={},
+        cfg=cfg,
+        flash_llm=_RunawayFlash(),
+        searcher=_StubSearcher(),
+        fetcher=_StubFetcher(),
+        skills=SkillRegistry(tmp_path),
+        citations=CitationRegistry(),
+        workspace=ws,
+        emitter=em,
+        budget=budget,
+        token_sink=lambda _: None,
+    )
+    # 单隔间只允许真实执行 2 次搜索，且 executed_queries 精准记录英文原词而非中文指令
+    assert res.tool_calls == 2 and budget.tool_calls == 2
+    assert res.executed_queries == ["english query 1", "english query 2"]

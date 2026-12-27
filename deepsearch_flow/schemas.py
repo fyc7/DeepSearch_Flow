@@ -136,6 +136,7 @@ class SubagentResult(BaseModel):
     citation_ids: list[str] = Field(default_factory=list)
     source_errors: dict[str, str] = Field(default_factory=dict)
     tool_calls: int = 0
+    executed_queries: list[str] = Field(default_factory=list)
     tokens: int = 0
     elapsed_ms: int = 0
     error: str = ""

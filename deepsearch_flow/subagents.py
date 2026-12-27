@@ -425,6 +425,8 @@ async def run_subagent(
 
     local_tokens = 0
     local_tool_calls = 0
+    executed_queries: list[str] = []
+    search_cap = max(1, int(cfg.guardrails.max_searches_per_subagent))
     seen_urls: set[str] = set()
     cids_seen: list[str] = []
     aliases_seen: dict[str, list[str]] = {}
@@ -447,11 +449,20 @@ async def run_subagent(
     async def web_search_tool(query: str, objective: str = "") -> str:
         """执行多源网络搜索 → 快模型重排 → 并发抓取 → 提取事实、别名与引用 ID。"""
         nonlocal local_tool_calls
+        if local_tool_calls >= search_cap:
+            return json.dumps(
+                {
+                    "error": f"subagent_search_cap_reached:{local_tool_calls}/{search_cap}",
+                    "note": "本隔间已达单次搜索上限，请立即停止调用搜索工具，仅基于已获证据输出最终 JSON 交给 Lead/Mentor 复盘。",
+                },
+                ensure_ascii=False,
+            )
         ok, reason = budget.check()
         if not ok:
             return json.dumps({"error": f"budget_exhausted:{reason}"}, ensure_ascii=False)
         budget.consume_tools(1)
         local_tool_calls += 1
+        executed_queries.append(str(query or "").strip())
         text, cids, als = await execute_search_pipeline(
             query=query,
             objective=objective or instruction,
@@ -485,11 +496,20 @@ async def run_subagent(
     async def academic_search_tool(query: str, objective: str = "") -> str:
         """仅在需要学术论文、实验文献、DOI 或预印本时按需调用（检索 Europe PMC + arXiv 官方免费接口）。"""
         nonlocal local_tool_calls
+        if local_tool_calls >= search_cap:
+            return json.dumps(
+                {
+                    "error": f"subagent_search_cap_reached:{local_tool_calls}/{search_cap}",
+                    "note": "本隔间已达单次搜索上限，请立即停止调用搜索工具，仅基于已获证据输出最终 JSON 交给 Lead/Mentor 复盘。",
+                },
+                ensure_ascii=False,
+            )
         ok, reason = budget.check()
         if not ok:
             return json.dumps({"error": f"budget_exhausted:{reason}"}, ensure_ascii=False)
         budget.consume_tools(1)
         local_tool_calls += 1
+        executed_queries.append(str(query or "").strip())
         acad_batch = await search_academic(
             query,
             max_results=cfg.retrieval.per_source_results,
@@ -611,6 +631,7 @@ async def run_subagent(
                     citation_ids=cids_seen,
                     source_errors=source_errors_acc,
                     tool_calls=local_tool_calls,
+                    executed_queries=list(executed_queries),
                     tokens=local_tokens,
                     elapsed_ms=int((time.perf_counter() - t0) * 1000),
                 )
@@ -653,6 +674,8 @@ async def run_subagent(
                 except Exception as exc:
                     out = json.dumps({"error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False)
                 messages.append(ToolMessage(tool_call_id=tc_id, name=name, content=str(out)))
+            if local_tool_calls >= search_cap:
+                break
 
         if ended_with_tools or not final_text:
             messages, _ = repair_dangling_tool_calls(
@@ -721,6 +744,7 @@ async def run_subagent(
             citation_ids=merged_cids,
             source_errors=source_errors_acc,
             tool_calls=local_tool_calls,
+            executed_queries=list(executed_queries),
             tokens=local_tokens,
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
         )
@@ -738,6 +762,7 @@ async def run_subagent(
             citation_ids=cids_seen,
             source_errors=source_errors_acc,
             tool_calls=local_tool_calls,
+            executed_queries=list(executed_queries),
             tokens=local_tokens,
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             error="TIMED_OUT",
@@ -753,6 +778,7 @@ async def run_subagent(
             citation_ids=cids_seen,
             source_errors=source_errors_acc,
             tool_calls=local_tool_calls,
+            executed_queries=list(executed_queries),
             tokens=local_tokens,
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             error="STOPPED",
@@ -768,6 +794,7 @@ async def run_subagent(
             citation_ids=cids_seen,
             source_errors=source_errors_acc,
             tool_calls=local_tool_calls,
+            executed_queries=list(executed_queries),
             tokens=local_tokens,
             elapsed_ms=int((time.perf_counter() - t0) * 1000),
             error=f"{type(exc).__name__}: {exc}",

@@ -1174,7 +1174,12 @@ def build_flow_runtime(
         coros = [_run_verify(tc) for tc in kept_verify_calls] + [
             _spawn_task(i, tc) for i, tc in enumerate(limited.kept_task_calls, start=1)
         ]
+        real_round_queries: list[str] = []
         if coros:
+            verify_q_by_tc = {
+                str(tc.get("id") or f"v_{i}"): str((tc.get("args") or {}).get("query") or "").strip()
+                for i, tc in enumerate(kept_verify_calls)
+            }
             outcomes = await asyncio.gather(*coros, return_exceptions=True)
             for item in outcomes:
                 if isinstance(item, Exception):
@@ -1201,6 +1206,9 @@ def build_flow_runtime(
                         metrics["source_error_events"] += len(errs)
                     if rej:
                         _record_rejected(rej)
+                    vq = verify_q_by_tc.get(tc_id) or str(updated.suggested_query or updated.claim).strip()
+                    if vq:
+                        real_round_queries.append(vq)
                     for k, vals in als.items():
                         dst = known_aliases.setdefault(k, [])
                         for v in vals:
@@ -1257,6 +1265,9 @@ def build_flow_runtime(
                             if v not in dst:
                                 dst.append(v)
                     sub_results.append(res.model_dump())
+                    for eq in (res.executed_queries or []):
+                        if eq:
+                            real_round_queries.append(eq)
                     new_tool_msgs.append(
                         ToolMessage(
                             tool_call_id=tc_id,
@@ -1294,7 +1305,8 @@ def build_flow_runtime(
         brief_dict["hypotheses"] = hypotheses
         if not done_flag:
             review_start = time.perf_counter()
-            round_queries = [
+            # v0.8.1: 基于子代理与核验器真实执行过的搜索词统计语种（修复此前误统计 Lead 中文 instruction 的 Bug）
+            round_queries = list(real_round_queries) or [
                 str((tc.get("args") or {}).get("query") or (tc.get("args") or {}).get("instruction")
                     or (tc.get("args") or {}).get("hypothesis_id") or "")[:200]
                 for tc in tcs if tc.get("name") in ("verify_hypothesis", "task")
@@ -1309,7 +1321,7 @@ def build_flow_runtime(
                 "elapsed_ms": int((review_start - started) * 1000),
                 "new_citation_ids": [r.id for r in citations.all_records()[cits_before:]],
                 "source_errors": source_errors,
-                "queries": round_queries,
+                "queries": round_queries[:16],
                 "query_lang_counts": lang_counts,
                 "results": [{k: r.get(k) for k in ("status", "verdict", "citation_ids", "summary")}
                             for r in sub_results[len(state.get("subagent_results") or []):]],
