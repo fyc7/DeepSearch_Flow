@@ -916,6 +916,18 @@ pre.json-box {
 .m-bar-fill.warn { background: #d97706; }
 .m-bar-fill.err { background: var(--err); }
 .m-note { font-size: 11px; color: var(--text-muted); line-height: 1.45; margin-top: 5px; }
+.m-explain {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  margin: 5px 0 7px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  border-left: 2px solid #cbd5e1;
+}
+.m-explain:last-child { margin-bottom: 0; }
+.m-explain strong { color: var(--text); font-weight: 600; }
 .m-detail-list { margin-top: 6px; display: flex; flex-direction: column; gap: 5px; }
 .m-detail-item {
   display: flex;

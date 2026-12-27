@@ -1369,6 +1369,7 @@ function renderRunEndMetricsInspector(el, sel, detail) {
         <div class="kv-k">参考答案</div><div class="kv-v">${esc(m.ground_truth || "—")}</div>
         <div class="kv-k">语义 / 引用</div><div class="kv-v">${m.sem === true ? "语义 ✓" : (m.sem === false ? "语义 ✗" : "—")} · ${m.citation_ok ? "citation_ok ✓" : "待核"}</div>
       </div>
+      <div class="m-explain">通俗说明：<strong>EM</strong> 是去掉标点、空格和大小写后，看答案和标准答案是不是一模一样（有没有最终答对）；<strong>语义</strong>允许译名或写法不同但意思一致；<strong>citation_ok</strong> 只检查引用编号确实存在，不检查内容真支撑。</div>
     </div>
 
     <div class="card m-card">
@@ -1376,8 +1377,11 @@ function renderRunEndMetricsInspector(el, sel, detail) {
       ${rd && m.rc_llm !== null
         ? renderBarRow(`Context Recall (RAGAS ${rd.supported}/${rd.total})`, numTxt(m.rc_llm), m.rc_llm, m.rc_llm >= 1 ? "ok" : (m.rc_llm >= 0.5 ? "warn" : "err"))
         : renderBarRow("Context Recall (待 Judge)", `字符串代理 ${m.rc_str === 1 ? "1 (可能虚高)" : "0"}`, m.rc_str || 0, "warn")}
+      <div class="m-explain"><strong>RC（召回率）</strong>：把“推出答案必需的关键证据”拆成几条，看搜回来的内容找齐了几成；越接近 1.0 漏抓越少。</div>
       ${renderBarRow(`Context Precision (AP · ${m.fc_rel || 0}/${m.fc_tot || 0})`, `${numTxt(m.cp_ap)} · 命中 ${pctTxt(m.cp_rate)}`, m.cp_ap, m.cp_ap >= 0.8 ? "ok" : (m.cp_ap >= 0.5 ? "warn" : "err"))}
+      <div class="m-explain"><strong>CP（精确度）</strong>：抓回来的网页里有多少真有用，且<strong>越早抓到有用的分越高</strong>；噪音越多或好证据越靠后，分就越低。</div>
       ${m.f1 !== null ? `<div class="m-note">单题参考 F1：<strong>${numTxt(m.f1)}</strong>（跨题数据集均值更具统计意义）${rd?.truncated ? " · ⚠ 证据超窗已截断" : ""}</div>` : ""}
+      <div class="m-explain"><strong>F1</strong>：把“找全没（RC）”和“噪音多不多（CP）”合成一个平衡分；单题只作参考，看整批题的平均值最准。</div>
       ${rcReqsHtml}
     </div>
 
@@ -1386,6 +1390,7 @@ function renderRunEndMetricsInspector(el, sel, detail) {
       ${fd && m.faith !== null
         ? renderBarRow("原子陈述被引用支撑比例", numTxt(m.faith), m.faith, m.faith >= 0.85 ? "ok" : (m.faith >= 0.6 ? "warn" : "err"))
         : `<div class="m-note">点击上方「运行 RAGAS 核查」，按原子陈述逐条核对引用支撑（结果会缓存在本地）。</div>`}
+      <div class="m-explain"><strong>Faithfulness（忠实度）</strong>：把答案和理由拆成一句句事实，逐句看引用原文能不能真正支撑它，防瞎编、防脑补；越接近 1.0 越老实。</div>
       ${faithHtml ? `<div class="m-note" style="margin-top:6px;">${faithUnsup.length ? `未获引用充分支撑的陈述（${faithUnsup.length} 条）：` : "抽查陈述明细："}</div>${faithHtml}` : ""}
     </div>
 
@@ -1396,6 +1401,7 @@ function renderRunEndMetricsInspector(el, sel, detail) {
         <div class="kv-k">工具 / 子代理</div><div class="kv-v">${m.total_tool_calls || 0} 次 · ${m.sub_cnt || 0} 个隔间（${pctTxt(m.sub_tok_pct)} tok）</div>
         <div class="kv-k">缓存 / 证据量</div><div class="kv-v">url_cache ${m.cache_hits || 0} 次 · ${Number(m.ctx_chars || 0).toLocaleString()} 字</div>
       </div>
+      <div class="m-explain"><strong>Stopping（停止行为）</strong>：看它是不是“该停就停”——答对立刻收工最好；早就找到答案却接着乱搜叫“过冲未停”；跑光额度仍没结论叫“预算耗尽”。<br/><strong>Compactness（紧凑度）</strong>：看过程省不省力，包括轮次、工具次数、子代理吃掉多少字量（Token），以及缓存免掉了几次重复抓网页。</div>
     </div>
 
     <div class="card m-card">
@@ -1405,7 +1411,7 @@ function renderRunEndMetricsInspector(el, sel, detail) {
         <div class="kv-k">Token</div><div class="kv-v">${Number(m.total_tokens || 0).toLocaleString()}（in ${Number(m.input_tokens || 0).toLocaleString()} / out ${Number(m.output_tokens || 0).toLocaleString()}）</div>
         <div class="kv-k">估算/实测成本</div><div class="kv-v">${esc(costTxt)}</div>
       </div>
-      <div class="m-note">按 DeepSeek Flash 闲时单价（未命中 ¥1/M、命中 ¥0.02/M、输出 ¥4/M）；工作日高峰 ×2。</div>
+      <div class="m-explain"><strong>延迟</strong>：从开始到出答案一共等了多少秒。<br/><strong>成本</strong>：这道题按字量（Token）和缓存命中折合的人民币；新跑的题会按 DeepSeek 实际缓存命中精确计价，旧记录按闲时区间估算（未命中 ¥1/M、命中 ¥0.02/M、输出 ¥4/M，工作日高峰 ×2）。</div>
     </div>
 
     <details class="m-raw-details">
