@@ -23,6 +23,8 @@ class RankedSearchResult(BaseModel):
     url: str
     snippet: str = ""
     source: str = ""
+    page_type: str = ""   # article / official / paper / wiki / catalog / shop / homepage / ad
+    coverage: str = ""    # both / single / none
     score: float = 0.0
     reason: str = ""
     kept: bool = True

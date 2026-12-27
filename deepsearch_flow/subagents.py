@@ -78,6 +78,11 @@ def _parse_json_dict(text: str) -> Optional[dict]:
         return None
 
 
+def _query_dedup_key(query: str) -> str:
+    tokens = sorted({t for t in re.findall(r"[a-z0-9\u4e00-\u9fff]+", (query or "").casefold()) if t})
+    return " ".join(tokens)
+
+
 async def execute_search_pipeline(
     *,
     query: str,
@@ -96,6 +101,7 @@ async def execute_search_pipeline(
     budget: BudgetGuard,
     seen_urls: set[str],
     source_errors_acc: dict[str, str],
+    dead_urls: Optional[set[tuple[str, str]]] = None,
 ) -> tuple[str, list[str], dict[str, list[str]]]:
     """原子检索流水线：多源搜索(快照+报错透传) → 快模型重排 → 并发抓取 → 压缩提别名与引文 → 登记引用。"""
     t0 = time.perf_counter()
@@ -132,13 +138,35 @@ async def execute_search_pipeline(
         }
         return json.dumps(payload, ensure_ascii=False), [], {}
 
+    q_key = _query_dedup_key(query)
+    candidates = batch.results
+    skipped_dead = 0
+    if dead_urls is not None and q_key:
+        kept_candidates = []
+        for r in candidates:
+            nu = MultiSourceSearcher._normalize_url(r.url)
+            if nu and (q_key, nu) in dead_urls:
+                skipped_dead += 1
+                continue
+            kept_candidates.append(r)
+        candidates = kept_candidates
+
+    if not candidates:
+        payload = {
+            "query": query,
+            "note": f"本查询命中的 {skipped_dead} 条 URL 在本轮运行前序已全文核查判定无关，已零成本跳过",
+            "skipped_dead": skipped_dead,
+            "evidence": [],
+        }
+        return json.dumps(payload, ensure_ascii=False), [], {}
+
     t_rr = time.perf_counter()
     ranked = await rerank_search_results(
         flash_llm,
         question=question,
         objective=objective,
         query=query,
-        results=batch.results,
+        results=candidates,
         top_k=cfg.retrieval.rerank_topk,
         token_sink=token_sink,
     )
@@ -147,10 +175,10 @@ async def execute_search_pipeline(
         span_id=f"{span_id}_rerank",
         parent_id=parent_span_id,
         agent=agent_label,
-        title=f"重排: {sum(1 for x in ranked if x.kept)}/{len(ranked)} 页通过抓取阈值",
+        title=f"重排: {sum(1 for x in ranked if x.kept)}/{len(ranked)} 页通过抓取阈值" + (f"（跳过 {skipped_dead} 已知无关）" if skipped_dead else ""),
         status="ok",
         elapsed_ms=int((time.perf_counter() - t_rr) * 1000),
-        data={"query": query, "ranked": [r.model_dump() for r in ranked]},
+        data={"query": query, "objective": objective, "skipped_dead": skipped_dead, "ranked": [r.model_dump() for r in ranked]},
     )
 
     to_fetch = []
@@ -240,6 +268,10 @@ async def execute_search_pipeline(
                     verified=(agent_label.startswith("verifier") or agent_label.startswith("hyp:")),
                 )
                 registered_cids.append(rec.id)
+        if not ev.relevant and dead_urls is not None and q_key and doc.quality != "snippet_only":
+            nu = MultiSourceSearcher._normalize_url(item.url)
+            if nu:
+                dead_urls.add((q_key, nu))
         emitter.emit(
             "fetch_compress",
             span_id=f"{span_id}_fc_{abs(hash(item.url)) % 9999}",
@@ -324,6 +356,7 @@ async def run_subagent(
     avoid_scope: Optional[list[str]] = None,
     agent_label_override: str = "",
     cancel_event: Optional[asyncio.Event] = None,
+    dead_urls: Optional[set[tuple[str, str]]] = None,
 ) -> tuple[SubagentResult, dict[str, Any]]:
     """在独立隔间运行 explorer 或 verifier 子代理，强制超时隔离并禁止递归派生。
     返回 (SubagentResult, extra_meta)，extra_meta 含 conflict_confirmed / rejected_pattern / rewrite_queries。
@@ -396,6 +429,7 @@ async def run_subagent(
             budget=budget,
             seen_urls=seen_urls,
             source_errors_acc=source_errors_acc,
+            dead_urls=dead_urls,
         )
         for cid in cids:
             if cid not in cids_seen:
@@ -704,6 +738,7 @@ async def verify_hypothesis_item(
     token_sink: Callable[[dict[str, int]], None],
     rejected_clues: Optional[list[dict[str, Any]]] = None,
     cancel_event: Optional[asyncio.Event] = None,
+    dead_urls: Optional[set[tuple[str, str]]] = None,
 ) -> tuple[HypothesisItem, dict[str, str], dict[str, list[str]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """阶梯式猜测核验（B 组）：前 2 次轻量快查；仅无网络报错仍未决且达最终次时自动升档为深度 verifier。"""
     t0 = time.perf_counter()
@@ -773,6 +808,7 @@ async def verify_hypothesis_item(
             rejected_clues=rejected_clues,
             agent_label_override=agent_label,
             cancel_event=cancel_event,
+            dead_urls=dead_urls,
         )
         verdict = res.verdict or "insufficient"
         conflict_confirmed = bool(extra.get("conflict_confirmed", False))
@@ -804,6 +840,7 @@ async def verify_hypothesis_item(
             budget=budget,
             seen_urls=seen_urls,
             source_errors_acc=source_errors_acc,
+            dead_urls=dead_urls,
         )
         out_cids = list(cids)
         try:

@@ -14,6 +14,14 @@ git revert <commit_sha>
 
 ---
 
+## v0.7.8 (2026-12-27) — 重排硬分类封顶 + 摘要窗口放宽 + 跨隔间死页零成本去重
+
+- **门限对齐与摘要放宽**（`tools/rerank.py`）：放行门限由 `>= 3.0` 对齐至 **`>= 5.0`**（保留第 1 名保底），摘要截断窗口由 `220` 字放宽至 **`500` 字**（落盘 `550` 字）。
+- **硬分类与代码强制封顶**（`schemas.py`、`tools/rerank.py`）：`RankedSearchResult` 新增 `page_type` / `coverage` 字段，Prompt 改为“先硬分类再按死刻度打分”，并在代码层强制封顶（`none ≤ 2.0`、`single ≤ 4.0`、`shop/catalog/homepage/ad ≤ 3.0`）。
+- **跨隔间同查询无效页去重 + 观测补齐**（`subagents.py`、`graph.py`）：全 Run 维护 `(规范化查询词集合, URL)` 无关页集合 `dead_urls`（仅记录全文核查 `relevant=False` 且非降级摘要的页面），在 **`rerank` 前**零成本跳过（换新查询词仍允许重查）；并在 `rerank` Trace 事件补记 `objective` 与 `skipped_dead`。
+
+---
+
 ## v0.7.7 (2026-12-27) — Agent 瘦身与 2 处真实去重 Bug 修复（冻结 Agent 架构前收口）
 
 - **统一猜测写入入口**（`ledger.py`、`graph.py`）：新增 `register_hypothesis()` 作为 Lead 与 Mentor 共用的唯一新增猜测入口，统一做归一化去重、死胡同黑名单拦截、`depends_on` 校验与 ID 分配，根治 Lead 照抄 Mentor 猜测空转一轮的问题。

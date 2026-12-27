@@ -56,12 +56,17 @@ async def test_rerank_filters_same_name_noise():
     class _FakeRerankLLM:
         async def ainvoke(self, messages):
             return AIMessage(
-                content='[{"index": 1, "score": 2, "reason": "激战2职业，同名噪音"}, {"index": 2, "score": 9.5, "reason": "腾讯代理格斗手游星桥纪"}]'
+                content=(
+                    '[{"index": 1, "score": 2, "reason": "激战2职业，同名噪音"},'
+                    ' {"index": 2, "score": 9.5, "reason": "腾讯代理格斗手游星桥纪"},'
+                    ' {"index": 3, "score": 4.0, "reason": "仅沾边但未涉及核心约束"}]'
+                )
             )
 
     rows = [
         SearchResult(title="星桥纪 - 激战2 Wiki", url="https://gw2.example/rev", snippet="职业技能", source="wiki"),
         SearchResult(title="星桥纪 - 腾讯格斗手游", url="https://baike.example/hwz", snippet="角色重炮 43岁教官", source="iqs"),
+        SearchResult(title="格斗游戏盘点", url="https://list.example/fg", snippet="泛泛推荐", source="exa"),
     ]
     ranked = await rerank_search_results(
         _FakeRerankLLM(),
@@ -69,10 +74,11 @@ async def test_rerank_filters_same_name_noise():
         objective="查格斗手游角色",
         query="星桥纪 角色",
         results=rows,
-        top_k=2,
+        top_k=3,
     )
     assert ranked[0].url == "https://baike.example/hwz" and ranked[0].kept is True
-    assert ranked[1].url == "https://gw2.example/rev" and ranked[1].kept is False
+    assert ranked[1].url == "https://list.example/fg" and ranked[1].kept is False
+    assert ranked[2].url == "https://gw2.example/rev" and ranked[2].kept is False
 
 
 def test_skill_registry_progressive_load():
@@ -333,3 +339,98 @@ def test_citation_registry_dedupes_url_fragment_and_substring_quote():
         verified=True,
     )
     assert r3.id == "C2" and len(reg.all_records()) == 2
+
+
+async def test_rerank_hard_classification_caps_and_snippet_window():
+    seen_prompt = ""
+    long_tail = "TAIL_MARKER_AT_350"
+    long_snip = ("A" * 330) + " " + long_tail + " " + ("B" * 200)
+
+    class _CapCheckLLM:
+        async def ainvoke(self, messages):
+            nonlocal seen_prompt
+            seen_prompt = str(messages[0].content)
+            # 故意虚高打分：验证代码层按 page_type / coverage 强制封顶
+            return AIMessage(
+                content=(
+                    '[{"index": 1, "page_type": "article", "coverage": "both", "score": 8.5, "reason": "两端均覆盖"},'
+                    ' {"index": 2, "page_type": "article", "coverage": "single", "score": 7.5, "reason": "仅沾单端"},'
+                    ' {"index": 3, "page_type": "shop", "coverage": "both", "score": 9.0, "reason": "商城引流页"}]'
+                )
+            )
+
+    rows = [
+        SearchResult(title="Core Article", url="https://a.example/1", snippet=long_snip, source="exa"),
+        SearchResult(title="Single Side", url="https://b.example/2", snippet="only one side", source="exa"),
+        SearchResult(title="Shop Page", url="https://c.example/3", snippet="buy now", source="exa"),
+    ]
+    ranked = await rerank_search_results(
+        _CapCheckLLM(), question="Q", objective="obj", query="q", results=rows, top_k=3
+    )
+    assert long_tail in seen_prompt  # 已放宽到 500 字（超过旧 220 字截断）
+    by_url = {r.url: r for r in ranked}
+    assert by_url["https://a.example/1"].score == 8.5 and by_url["https://a.example/1"].kept is True
+    assert by_url["https://b.example/2"].score == 4.0 and by_url["https://b.example/2"].kept is False
+    assert by_url["https://c.example/3"].score == 3.0 and by_url["https://c.example/3"].kept is False
+
+
+async def test_dead_urls_skips_known_irrelevant_before_rerank(tmp_path: Path):
+    from deepsearch_flow.config import FlowConfig, ModelSpec
+    from deepsearch_flow.events import TraceEmitter
+    from deepsearch_flow.middlewares import BudgetGuard
+    from deepsearch_flow.schemas import Document
+    from deepsearch_flow.subagents import execute_search_pipeline
+
+    rerank_calls = 0
+
+    class _CountingFlash:
+        async def ainvoke(self, messages):
+            nonlocal rerank_calls
+            txt = str(messages[0].content)
+            if "重排过滤器" in txt:
+                rerank_calls += 1
+                return AIMessage(content='[{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "ok"}]')
+            return AIMessage(content='{"relevant": false, "bullets": [], "aliases": [], "quotes": []}')
+
+    class _DocFetcher:
+        async def fetch(self, url, query=None):
+            return Document(url=url, title="Irrelevant Doc", content="no match here", fetcher="simple", quality="ok")
+
+    cfg = FlowConfig(
+        lead_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        flash_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
+        runs_dir=tmp_path / "runs",
+    )
+    ws = RunWorkspace(cfg.runs_dir, "dead_test")
+    em = TraceEmitter(ws.trace_path, "dead_test")
+    cits = CitationRegistry()
+    budget = BudgetGuard(cfg.guardrails)
+    searcher = MultiSourceSearcher([_StubSource("exa", [SearchResult(title="T", url="https://x.example/p1", snippet="snip", source="exa")])])
+    dead_urls: set[tuple[str, str]] = set()
+
+    # 第一次：全文判定无关 → 写入 dead_urls
+    await execute_search_pipeline(
+        query="alpha beta", objective="obj", question="Q", agent_label="explorer:1", parent_span_id="s1",
+        cfg=cfg, searcher=searcher, fetcher=_DocFetcher(), flash_llm=_CountingFlash(),
+        citations=cits, workspace=ws, emitter=em, token_sink=lambda _: None,
+        budget=budget, seen_urls=set(), source_errors_acc={}, dead_urls=dead_urls,
+    )
+    assert rerank_calls == 1 and len(dead_urls) == 1
+
+    # 第二次：换隔间（seen_urls 全新）但同查询词（词序打乱）→ 必须在 rerank 之前被零成本跳过
+    out2, _, _ = await execute_search_pipeline(
+        query="beta alpha", objective="obj2", question="Q", agent_label="explorer:2", parent_span_id="s2",
+        cfg=cfg, searcher=searcher, fetcher=_DocFetcher(), flash_llm=_CountingFlash(),
+        citations=cits, workspace=ws, emitter=em, token_sink=lambda _: None,
+        budget=budget, seen_urls=set(), source_errors_acc={}, dead_urls=dead_urls,
+    )
+    assert rerank_calls == 1 and "零成本跳过" in out2
+
+    # 第三次：换全新查询词 → 仍允许重查同一 URL（防误杀）
+    await execute_search_pipeline(
+        query="gamma delta", objective="obj3", question="Q", agent_label="explorer:3", parent_span_id="s3",
+        cfg=cfg, searcher=searcher, fetcher=_DocFetcher(), flash_llm=_CountingFlash(),
+        citations=cits, workspace=ws, emitter=em, token_sink=lambda _: None,
+        budget=budget, seen_urls=set(), source_errors_acc={}, dead_urls=dead_urls,
+    )
+    assert rerank_calls == 2

@@ -511,6 +511,7 @@ def build_flow_runtime(
     ]
     lead_with_tools = lead_llm.bind_tools(lead_tools_schema)
     mentor_model = mentor_llm if mentor_llm is not None else lead_llm
+    dead_urls: set[tuple[str, str]] = set()
 
     def _add_tokens(usage: dict[str, int]) -> None:
         tokens.add(usage)
@@ -1091,6 +1092,7 @@ def build_flow_runtime(
                 token_sink=_add_tokens,
                 rejected_clues=rejected_clues,
                 cancel_event=cancel_event,
+                dead_urls=dead_urls,
             )
             return ("hyp", tc_id, updated, errs, als, rej, def_child)
 
@@ -1128,6 +1130,7 @@ def build_flow_runtime(
                 token_sink=_add_tokens,
                 rejected_clues=rejected_clues,
                 avoid_scope=avoid_scope if atype == "explorer" else None,
+                dead_urls=dead_urls,
                 cancel_event=cancel_event,
             )
             return ("task", tc_id, res)

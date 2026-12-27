@@ -14,7 +14,7 @@ from langchain_core.messages import HumanMessage
 from ..config import extract_token_usage
 from ..schemas import RankedSearchResult, SearchResult
 
-RERANK_PROMPT = """你是搜索结果重排过滤器。在抓取网页正文前，请根据“研究问题 + 当前任务目标 + 查询词”，给每条候选网页打相关性分（0~10 分）。
+RERANK_PROMPT = """你是搜索结果重排过滤器。在抓取网页正文前，请先对每条候选做**硬分类**，再严格按刻度给相关性分（0~10 分）。
 
 研究问题：{question}
 当前任务：{objective}
@@ -23,13 +23,33 @@ RERANK_PROMPT = """你是搜索结果重排过滤器。在抓取网页正文前�
 候选列表：
 {candidates}
 
-打分标准：
-- 8~10：高度可能直接包含目标实体、硬约束或别名对应关系（如百科、官网、权威资料）
-- 5~7：可能提供线索或交叉锚点
-- 0~4：明显无关、同名不同义噪音（例如同一词汇指向完全不同的游戏/领域/人物）、纯广告或无关聚合页
+第一步：硬分类
+- `page_type`：`article` / `official` / `paper` / `wiki`（实质正文资料页）或 `catalog` / `shop` / `homepage` / `ad`（书目导航/商城/泛首页/广告引流页）
+- `coverage`：`both`（摘要或标题显示有望同时连接目标两端或直接含核心答案）/ `single`（仅沾边单端且未见关联另一端）/ `none`（无关或同名不同义噪音）
+
+第二步：按硬刻度打分（禁止“理由说无关却给高分”）
+- 8~10：`both` 且为实质资料页，高度可能直接含目标实体、关键数值或交叉关系
+- 5~7：实质资料页且有较明确连接线索（`both` 偏弱）
+- 3~4：`single`（仅沾边一端）或 `catalog/homepage`，未见交叉证据
+- 0~2：`none`、同名不同义噪音、或 `shop/ad` 纯引流页
 
 严格只输出 JSON 数组，每个元素格式如下（不要解释，不要 markdown 代码块）：
-[{{"index": 1, "score": 9, "reason": "简短中文理由"}}]"""
+[{{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "简短中文理由"}}]"""
+
+_LOW_VALUE_PAGE_TYPES = {"shop", "catalog", "homepage", "ad"}
+
+
+def _apply_classification_cap(score: float, page_type: str, coverage: str) -> float:
+    capped = max(0.0, min(10.0, float(score)))
+    pt = (page_type or "").strip().lower()
+    cov = (coverage or "").strip().lower()
+    if cov == "none":
+        capped = min(capped, 2.0)
+    elif cov == "single":
+        capped = min(capped, 4.0)
+    if pt in _LOW_VALUE_PAGE_TYPES:
+        capped = min(capped, 3.0)
+    return round(capped, 1)
 
 
 def _extract_json_array(text: str) -> Optional[list[dict]]:
@@ -78,10 +98,10 @@ async def rerank_search_results(
     top_k = max(1, min(top_k, len(results)))
     lines = []
     for i, r in enumerate(results, start=1):
-        snip = (r.snippet or "").replace("\n", " ")[:220]
+        snip = (r.snippet or "").replace("\n", " ")[:500]
         lines.append(f"{i}. [{r.source}] {r.title}\n   URL: {r.url}\n   Snippet: {snip}")
 
-    scored_map: dict[int, tuple[float, str]] = {}
+    scored_map: dict[int, tuple[float, str, str, str]] = {}
     if flash_llm is not None:
         prompt = RERANK_PROMPT.format(
             question=question,
@@ -97,25 +117,31 @@ async def rerank_search_results(
             if arr:
                 for row in arr:
                     idx = int(row.get("index", 0))
-                    score = float(row.get("score", 0.0))
+                    pt = str(row.get("page_type") or "").strip().lower()[:24]
+                    cov = str(row.get("coverage") or "").strip().lower()[:16]
+                    raw_score = float(row.get("score", 0.0))
+                    score = _apply_classification_cap(raw_score, pt, cov)
                     reason = str(row.get("reason") or "").strip()[:120]
                     if 1 <= idx <= len(results):
-                        scored_map[idx] = (max(0.0, min(10.0, score)), reason)
+                        scored_map[idx] = (score, reason, pt, cov)
         except Exception:
             scored_map = {}
 
     ranked: list[RankedSearchResult] = []
     for i, r in enumerate(results, start=1):
         if i in scored_map:
-            sc, reason = scored_map[i]
+            sc, reason, pt, cov = scored_map[i]
         else:
             sc, reason = _heuristic_score(query, objective, r)
+            pt, cov = "", ""
         ranked.append(
             RankedSearchResult(
                 title=r.title,
                 url=r.url,
-                snippet=(r.snippet or "")[:280],
+                snippet=(r.snippet or "")[:550],
                 source=r.source,
+                page_type=pt,
+                coverage=cov,
                 score=round(sc, 1),
                 reason=reason,
                 kept=False,
@@ -124,7 +150,7 @@ async def rerank_search_results(
 
     ranked.sort(key=lambda x: x.score, reverse=True)
     for idx, item in enumerate(ranked):
-        # 只要在前 top_k 且不是极低分（至少保留第 1 条保底，防误杀）就保留抓取
-        if idx == 0 or (idx < top_k and item.score >= 3.0):
+        # 与 Prompt 刻度对齐（0~4 明显无关，5~7 可能提供线索，8~10 高度相关）；保留第 1 名作最低保底防整批归零
+        if idx == 0 or (idx < top_k and item.score >= 5.0):
             item.kept = True
     return ranked
