@@ -1953,7 +1953,72 @@ function wireEvents() {
   });
 }
 
+function initPaneResizers() {
+  const shell = $("main-shell");
+  if (!shell) return;
+  const DEF_LEFT = 280;
+  const DEF_RIGHT = 430;
+  const MIN_LEFT = 190;
+  const MIN_RIGHT = 280;
+  const MIN_CENTER = 300;
+  let leftW = Number(localStorage.getItem("dsf_left_w") || DEF_LEFT);
+  let rightW = Number(localStorage.getItem("dsf_right_w") || DEF_RIGHT);
+
+  const clampAndApply = () => {
+    const total = shell.clientWidth || window.innerWidth;
+    leftW = Math.max(MIN_LEFT, Math.min(Math.max(MIN_LEFT, total - MIN_CENTER - rightW - 12), leftW));
+    rightW = Math.max(MIN_RIGHT, Math.min(Math.max(MIN_RIGHT, total - MIN_CENTER - leftW - 12), rightW));
+    shell.style.setProperty("--left-w", `${Math.round(leftW)}px`);
+    shell.style.setProperty("--right-w", `${Math.round(rightW)}px`);
+  };
+  clampAndApply();
+  window.addEventListener("resize", clampAndApply);
+
+  const bind = (el, side) => {
+    if (!el) return;
+    el.addEventListener("dblclick", () => {
+      if (side === "left") { leftW = DEF_LEFT; localStorage.setItem("dsf_left_w", String(DEF_LEFT)); }
+      else { rightW = DEF_RIGHT; localStorage.setItem("dsf_right_w", String(DEF_RIGHT)); }
+      clampAndApply();
+    });
+    el.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startLeft = leftW;
+      const startRight = rightW;
+      el.classList.add("dragging");
+      document.body.classList.add("col-resizing");
+      const onMove = (ev) => {
+        const dx = ev.clientX - startX;
+        const total = shell.clientWidth || window.innerWidth;
+        if (side === "left") {
+          const maxL = Math.max(MIN_LEFT, total - MIN_CENTER - startRight - 12);
+          leftW = Math.max(MIN_LEFT, Math.min(maxL, startLeft + dx));
+        } else {
+          const maxR = Math.max(MIN_RIGHT, total - MIN_CENTER - startLeft - 12);
+          rightW = Math.max(MIN_RIGHT, Math.min(maxR, startRight - dx));
+        }
+        shell.style.setProperty("--left-w", `${Math.round(leftW)}px`);
+        shell.style.setProperty("--right-w", `${Math.round(rightW)}px`);
+      };
+      const onUp = () => {
+        el.classList.remove("dragging");
+        document.body.classList.remove("col-resizing");
+        localStorage.setItem("dsf_left_w", String(Math.round(leftW)));
+        localStorage.setItem("dsf_right_w", String(Math.round(rightW)));
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  };
+  bind($("resizer-left"), "left");
+  bind($("resizer-right"), "right");
+}
+
 (async function init() {
+  initPaneResizers();
   wireEvents();
   await loadOverview();
   const first = state.overview?.runs?.[0];

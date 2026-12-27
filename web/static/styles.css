@@ -139,21 +139,46 @@ body {
 
 /* ── Three-Pane Layout ── */
 .shell {
+  --left-w: 280px;
+  --right-w: 430px;
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 280px minmax(0, 1fr) 390px;
+  grid-template-columns: var(--left-w) 6px minmax(300px, 1fr) 6px var(--right-w);
 }
 
 .pane {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  min-width: 0;
   background: var(--surface);
-  border-right: 1px solid var(--border);
 }
-.pane-right { border-right: none; border-left: 1px solid var(--border); }
 .pane-center { background: var(--bg); }
+.pane-resizer {
+  position: relative;
+  cursor: col-resize;
+  background: var(--bg);
+  touch-action: none;
+  z-index: 4;
+}
+.pane-resizer::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 1px;
+  background: var(--border);
+  transition: width 0.12s, background 0.12s;
+}
+.pane-resizer:hover::before,
+.pane-resizer.dragging::before {
+  width: 3px;
+  background: var(--accent);
+}
+body.col-resizing { cursor: col-resize !important; user-select: none !important; }
 
 .pane-tabs {
   display: flex;
