@@ -9,8 +9,10 @@ const state = {
   leftTab: "runs",
   rightTab: "detail",
   sse: null,
+  expandedDatasets: new Set(),
   expandedVersions: new Set(),
   expandedFamilies: new Set(),
+  knownDatasets: new Set(),
   versionsInitialized: false,
   lastLatestVersion: "",
   lineage: null,
@@ -177,9 +179,11 @@ function cmpFamilyDesc(a, b) {
 }
 
 function renderRunCardHtml(r) {
+  const dsKey = runDatasetKey(r);
   const em = r.exact_match === true ? `<span class="badge b-ok">EM ✓</span>`
     : r.semantic_match === true ? `<span class="badge b-ok">语义 ✓</span>`
-    : r.exact_match === false ? `<span class="badge b-err">EM ✗</span>` : "";
+    : r.exact_match === false ? `<span class="badge b-err">EM ✗</span>`
+    : (dsKey !== "validation" && r.status !== "running") ? `<span class="badge b-muted">盲测</span>` : "";
   const chain = r.chain_complete === true ? `<span class="badge b-ok">链完整</span>`
     : r.chain_complete === false ? `<span class="badge b-warn">断链</span>` : "";
   const resumeTag = r.parent_run_id ? `<span class="badge b-muted">续跑</span>` : "";
@@ -204,10 +208,10 @@ function renderRunCardHtml(r) {
 
 function runQuestionSortKey(qid) {
   const raw = String(qid || "").trim();
-  const m = raw.match(/^Q(\d+)$/i);
-  if (m) return [0, parseInt(m[1], 10), ""];
-  if (raw) return [1, 0, raw.toLowerCase()];
-  return [2, 0, ""];
+  const m = raw.match(/^([A-Z]+)(\d+)$/i);
+  if (m) return [m[1].toUpperCase() === "Q" ? 0 : 1, parseInt(m[2], 10), m[1].toUpperCase()];
+  if (raw) return [2, 0, raw.toLowerCase()];
+  return [3, 0, ""];
 }
 
 function cmpRunByQidThenTime(a, b) {
@@ -221,6 +225,18 @@ function cmpRunByQidThenTime(a, b) {
   return tb.localeCompare(ta);
 }
 
+function runDatasetKey(r) {
+  const exp = String(r?.extra?.dataset || "").trim();
+  if (exp) return exp;
+  if (/^B\d+$/i.test(String(r?.question_id || "").trim())) return "blind_10_20261227";
+  return "validation";
+}
+
+function datasetDisplayName(ds) {
+  if (ds === "validation") return "验证集 · Q1–Q11";
+  return `盲测抽样 · ${ds}`;
+}
+
 function renderLeftRuns() {
   const el = $("left-runs-view");
   const runs = state.overview?.runs || [];
@@ -229,71 +245,131 @@ function renderLeftRuns() {
     return;
   }
 
-  // 两级分层：第一层按 v0.x 主系列（如 v0.7 / v0.6 / v0.5），第二层按具体小版本（如 v0.7.3 / v0.7.2）
-  const famMap = new Map();
+  // 三级分层：数据集文件夹 → v0.x 主系列 → v0.x.y 小版本（组内按自然题号 Q1/Q2 或 B1/B2 排序，同题按时间倒序）
+  const dsMap = new Map();
+  const dsLatestTs = new Map();
   for (const r of runs) {
+    const ds = runDatasetKey(r);
     const ver = (r.app_version || "").trim() || "untagged";
     const fam = versionFamily(ver);
+    if (!dsMap.has(ds)) dsMap.set(ds, new Map());
+    const famMap = dsMap.get(ds);
     if (!famMap.has(fam)) famMap.set(fam, new Map());
     const verMap = famMap.get(fam);
     if (!verMap.has(ver)) verMap.set(ver, []);
     verMap.get(ver).push(r);
+    const ts = String(r.created_at || r.run_id || "");
+    if (!dsLatestTs.has(ds) || ts > dsLatestTs.get(ds)) dsLatestTs.set(ds, ts);
   }
-  const families = [...famMap.keys()].sort(cmpFamilyDesc);
-  const latestFam = families[0] || "";
-  const latestVer = latestFam ? [...famMap.get(latestFam).keys()].sort(cmpVersionDesc)[0] || "" : "";
+  const datasets = [...dsMap.keys()].sort((a, b) => (dsLatestTs.get(b) || "").localeCompare(dsLatestTs.get(a) || ""));
+  const newestDs = datasets[0] || "";
+  const newestFamMap = newestDs ? dsMap.get(newestDs) : null;
+  const newestFam = newestFamMap ? [...newestFamMap.keys()].sort(cmpFamilyDesc)[0] || "" : "";
+  const newestVer = newestFam ? [...newestFamMap.get(newestFam).keys()].sort(cmpVersionDesc)[0] || "" : "";
 
-  // 默认只打开最新 v0.x 及其最新小版本 v0.x.y；之后保留用户手动展开/折叠状态
-  if (!state.versionsInitialized && latestFam) {
-    state.expandedFamilies = new Set([latestFam]);
-    state.expandedVersions = new Set(latestVer ? [latestVer] : []);
-    state.lastLatestVersion = latestVer;
+  if (!state.versionsInitialized && newestDs) {
+    state.expandedDatasets = new Set([newestDs]);
+    state.expandedFamilies = new Set(newestFam ? [`${newestDs}::${newestFam}`] : []);
+    state.expandedVersions = new Set(newestVer ? [`${newestDs}::${newestVer}`] : []);
+    state.knownDatasets = new Set(datasets);
+    state.lastLatestVersion = newestVer;
     state.versionsInitialized = true;
-  } else if (latestVer && state.lastLatestVersion && latestVer !== state.lastLatestVersion && cmpVersionDesc(latestVer, state.lastLatestVersion) < 0) {
-    state.expandedFamilies.add(latestFam);
-    state.expandedVersions.add(latestVer);
-    state.lastLatestVersion = latestVer;
+  } else {
+    // 发现新建数据集文件夹（如刚启动盲测抽样）时自动展开一次，保留其余手动折叠状态
+    for (const ds of datasets) {
+      if (!state.knownDatasets.has(ds)) {
+        state.knownDatasets.add(ds);
+        const fm = dsMap.get(ds);
+        const topF = [...fm.keys()].sort(cmpFamilyDesc)[0] || "";
+        const topV = topF ? [...fm.get(topF).keys()].sort(cmpVersionDesc)[0] || "" : "";
+        state.expandedDatasets.add(ds);
+        if (topF) state.expandedFamilies.add(`${ds}::${topF}`);
+        if (topV) state.expandedVersions.add(`${ds}::${topV}`);
+      }
+    }
+    if (newestVer && state.lastLatestVersion && newestVer !== state.lastLatestVersion && cmpVersionDesc(newestVer, state.lastLatestVersion) < 0) {
+      state.expandedDatasets.add(newestDs);
+      state.expandedFamilies.add(`${newestDs}::${newestFam}`);
+      state.expandedVersions.add(`${newestDs}::${newestVer}`);
+      state.lastLatestVersion = newestVer;
+    }
   }
 
-  el.innerHTML = families
-    .map((fam) => {
-      const verMap = famMap.get(fam);
-      const vers = [...verMap.keys()].sort(cmpVersionDesc);
-      const allItems = vers.flatMap((v) => verMap.get(v) || []);
-      const famOpen = state.expandedFamilies.has(fam);
-      const isLatestFam = fam === latestFam;
-      const famRunning = allItems.some((r) => r.status === "running");
-      const famOk = allItems.filter((r) => r.exact_match === true || r.semantic_match === true).length;
-      const famBud = allItems.filter((r) => r.status === "budget_exhausted").length;
-      const famStats = [`${vers.length}版`, `${allItems.length}次`];
-      if (famOk) famStats.push(`✓${famOk}`);
-      if (famBud) famStats.push(`熔${famBud}`);
+  el.innerHTML = datasets
+    .map((ds) => {
+      const famMap = dsMap.get(ds);
+      const families = [...famMap.keys()].sort(cmpFamilyDesc);
+      const latestFam = families[0] || "";
+      const latestVer = latestFam ? [...famMap.get(latestFam).keys()].sort(cmpVersionDesc)[0] || "" : "";
+      const dsItems = families.flatMap((f) => [...famMap.get(f).values()].flat());
+      const dsOpen = state.expandedDatasets.has(ds);
+      const dsRunning = dsItems.some((r) => r.status === "running");
+      const dsOk = dsItems.filter((r) => r.exact_match === true || r.semantic_match === true).length;
+      const dsBud = dsItems.filter((r) => r.status === "budget_exhausted").length;
+      const dsStats = [`${dsItems.length}次`];
+      if (dsOk) dsStats.push(`✓${dsOk}`);
+      if (dsBud) dsStats.push(`熔${dsBud}`);
 
-      const innerHtml = famOpen
-        ? `<div class="fam-body">${vers
-            .map((ver) => {
-              const items = [...(verMap.get(ver) || [])].sort(cmpRunByQidThenTime);
-              const verOpen = state.expandedVersions.has(ver);
-              const isLatestVer = ver === latestVer;
-              const verRunning = items.some((r) => r.status === "running");
-              const okCnt = items.filter((r) => r.exact_match === true || r.semantic_match === true).length;
-              const budCnt = items.filter((r) => r.status === "budget_exhausted").length;
-              const statParts = [`${items.length}次`];
-              if (okCnt) statParts.push(`✓${okCnt}`);
-              if (budCnt) statParts.push(`熔${budCnt}`);
-              const cardsHtml = verOpen ? `<div class="ver-body">${items.map(renderRunCardHtml).join("")}</div>` : "";
+      const famHtml = dsOpen
+        ? `<div class="ds-body">${families
+            .map((fam) => {
+              const famKey = `${ds}::${fam}`;
+              const verMap = famMap.get(fam);
+              const vers = [...verMap.keys()].sort(cmpVersionDesc);
+              const allItems = vers.flatMap((v) => verMap.get(v) || []);
+              const famOpen = state.expandedFamilies.has(famKey);
+              const isLatestFam = fam === latestFam;
+              const famRunning = allItems.some((r) => r.status === "running");
+              const famOk = allItems.filter((r) => r.exact_match === true || r.semantic_match === true).length;
+              const famBud = allItems.filter((r) => r.status === "budget_exhausted").length;
+              const famStats = [`${vers.length}版`, `${allItems.length}次`];
+              if (famOk) famStats.push(`✓${famOk}`);
+              if (famBud) famStats.push(`熔${famBud}`);
+
+              const innerHtml = famOpen
+                ? `<div class="fam-body">${vers
+                    .map((ver) => {
+                      const verKey = `${ds}::${ver}`;
+                      const items = [...(verMap.get(ver) || [])].sort(cmpRunByQidThenTime);
+                      const verOpen = state.expandedVersions.has(verKey);
+                      const isLatestVer = ver === latestVer;
+                      const verRunning = items.some((r) => r.status === "running");
+                      const okCnt = items.filter((r) => r.exact_match === true || r.semantic_match === true).length;
+                      const budCnt = items.filter((r) => r.status === "budget_exhausted").length;
+                      const statParts = [`${items.length}次`];
+                      if (okCnt) statParts.push(`✓${okCnt}`);
+                      if (budCnt) statParts.push(`熔${budCnt}`);
+                      const cardsHtml = verOpen ? `<div class="ver-body">${items.map(renderRunCardHtml).join("")}</div>` : "";
+                      return `
+                        <div class="ver-group sub ${verOpen ? "open" : ""}" data-ver="${esc(verKey)}">
+                          <button type="button" class="ver-header sub ${verOpen ? "open" : ""}" data-ver-toggle="${esc(verKey)}" aria-expanded="${verOpen}">
+                            <span class="ver-left">
+                              <span class="ver-caret">${verOpen ? "▾" : "▸"}</span>
+                              <span class="ver-title">${esc(ver)}</span>
+                              ${isLatestVer ? `<span class="badge b-run">最新</span>` : ""}
+                              ${verRunning ? `<span class="ver-live-dot" title="运行中"></span>` : ""}
+                            </span>
+                            <span class="ver-stats">${esc(statParts.join(" · "))}</span>
+                          </button>
+                          ${cardsHtml}
+                        </div>
+                      `;
+                    })
+                    .join("")}</div>`
+                : "";
+
               return `
-                <div class="ver-group sub ${verOpen ? "open" : ""}" data-ver="${esc(ver)}">
-                  <button type="button" class="ver-header sub ${verOpen ? "open" : ""}" data-ver-toggle="${esc(ver)}" aria-expanded="${verOpen}">
+                <div class="fam-group ${famOpen ? "open" : ""}" data-fam="${esc(famKey)}">
+                  <button type="button" class="fam-header ${famOpen ? "open" : ""}" data-fam-toggle="${esc(famKey)}" aria-expanded="${famOpen}">
                     <span class="ver-left">
-                      <span class="ver-caret">${verOpen ? "▾" : "▸"}</span>
-                      <span class="ver-title">${esc(ver)}</span>
-                      ${isLatestVer ? `<span class="badge b-run">最新</span>` : ""}
-                      ${verRunning ? `<span class="ver-live-dot" title="运行中"></span>` : ""}
+                      <span class="ver-caret">${famOpen ? "▾" : "▸"}</span>
+                      <span class="fam-title">${esc(fam)}</span>
+                      ${isLatestFam ? `<span class="badge b-run">最新</span>` : ""}
+                      ${famRunning ? `<span class="ver-live-dot" title="运行中"></span>` : ""}
                     </span>
-                    <span class="ver-stats">${esc(statParts.join(" · "))}</span>
+                    <span class="ver-stats">${esc(famStats.join(" · "))}</span>
                   </button>
-                  ${cardsHtml}
+                  ${innerHtml}
                 </div>
               `;
             })
@@ -301,22 +377,29 @@ function renderLeftRuns() {
         : "";
 
       return `
-        <div class="fam-group ${famOpen ? "open" : ""}" data-fam="${esc(fam)}">
-          <button type="button" class="fam-header ${famOpen ? "open" : ""}" data-fam-toggle="${esc(fam)}" aria-expanded="${famOpen}">
+        <div class="ds-group ${dsOpen ? "open" : ""}" data-ds="${esc(ds)}">
+          <button type="button" class="ds-header ${dsOpen ? "open" : ""}" data-ds-toggle="${esc(ds)}" aria-expanded="${dsOpen}">
             <span class="ver-left">
-              <span class="ver-caret">${famOpen ? "▾" : "▸"}</span>
-              <span class="fam-title">${esc(fam)}</span>
-              ${isLatestFam ? `<span class="badge b-run">最新</span>` : ""}
-              ${famRunning ? `<span class="ver-live-dot" title="运行中"></span>` : ""}
+              <span class="ver-caret">${dsOpen ? "▾" : "▸"}</span>
+              <span class="ds-title">${esc(datasetDisplayName(ds))}</span>
+              ${dsRunning ? `<span class="ver-live-dot" title="运行中"></span>` : ""}
             </span>
-            <span class="ver-stats">${esc(famStats.join(" · "))}</span>
+            <span class="ver-stats">${esc(dsStats.join(" · "))}</span>
           </button>
-          ${innerHtml}
+          ${famHtml}
         </div>
       `;
     })
     .join("");
 
+  el.querySelectorAll("[data-ds-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ds = btn.dataset.dsToggle;
+      if (state.expandedDatasets.has(ds)) state.expandedDatasets.delete(ds);
+      else state.expandedDatasets.add(ds);
+      renderLeftRuns();
+    });
+  });
   el.querySelectorAll("[data-fam-toggle]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const f = btn.dataset.famToggle;
@@ -391,8 +474,10 @@ async function selectRun(runId) {
   }
   const hit = (state.overview?.runs || []).find((r) => r.run_id === runId);
   if (hit && hit.app_version) {
-    state.expandedFamilies.add(versionFamily(hit.app_version));
-    state.expandedVersions.add(hit.app_version);
+    const ds = runDatasetKey(hit);
+    state.expandedDatasets.add(ds);
+    state.expandedFamilies.add(`${ds}::${versionFamily(hit.app_version)}`);
+    state.expandedVersions.add(`${ds}::${hit.app_version}`);
   }
   renderLeftRuns();
   const detail = await fetchJSON(`/api/runs/${encodeURIComponent(runId)}`);
@@ -1619,8 +1704,14 @@ function renderLineageViews() {
   $("btn-lin-refresh")?.addEventListener("click", () => loadAndRenderLineage());
   $("btn-lin-expand-ver")?.addEventListener("click", () => {
     if (selVer) {
-      state.expandedFamilies.add(versionFamily(selVer));
-      state.expandedVersions.add(selVer);
+      for (const r of (state.overview?.runs || [])) {
+        if (r.app_version === selVer) {
+          const ds = runDatasetKey(r);
+          state.expandedDatasets.add(ds);
+          state.expandedFamilies.add(`${ds}::${versionFamily(selVer)}`);
+          state.expandedVersions.add(`${ds}::${selVer}`);
+        }
+      }
     }
     switchLeftTab("runs");
     renderLeftRuns();

@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.8.7 (2026-12-27) — 数据集文件夹三级分层 + 支持自定义盲测集 `POST /api/eval`
+
+- **盲测抽样数据集支持**（`runner.py`、`web/server.py`、`data/blind_10_20261227.jsonl`）：`execute_run()` / `BatchManager` 支持透传 `extra` 元数据；`EvalRequest` 新增可选 `dataset`（严格校验 `[A-Za-z0-9_-]+` 防路径穿越，保留题号如 `B1..B10` 并写入 `extra.dataset`）。已从 `question (2).jsonl` 剔除与验证集重合的第 17 题（`Q11`），固定种子 `20261227` 分层抽样 `10` 道未见题（`ZH=5`：`B1–B5`，`EN=5`：`B6–B10`）。
+- **左侧三级文件夹分层**（`web/static/app.js`、`web/static/styles.css`）：顶层按数据集文件夹分组（`盲测抽样 · <dataset>` / `验证集 · Q1–Q11`），内层保留 `v0.x → v0.x.y`，组内自然题号升序（支持 `Q1..Q11` 与 `B1..B10`），同题按时间倒序；新文件夹出现时自动展开，其余手动状态跨轮询保留。
+
+---
+
 ## v0.8.6 (2026-12-27) — 左侧运行列表按自然题号排序 + 自动删除中断记录
 
 - **左侧自然题号排序**（`web/static/app.js`）：版本组内改为按 `Q1 → Q2 → … → Q10 → Q11` 升序排列（非 `Q#` 排后），同题号按时间倒序。

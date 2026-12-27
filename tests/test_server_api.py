@@ -91,6 +91,14 @@ def test_selected_eval_queues_only_requested_questions_once(monkeypatch):
     assert [j["question_id"] for j in jobs] == selected
     assert all(j["max_total_steps"] == 36 and j["max_total_tool_calls"] == 90 for j in jobs)
 
+    # 验证自定义 blind 数据集与非法路径拦截
+    assert client.post("/api/eval", json={"dataset": "../validation"}).status_code == 422
+    jobs.clear()
+    r_blind = client.post("/api/eval", json={"dataset": "blind_10_20261227", "limit": 10})
+    assert r_blind.status_code == 200
+    assert [j["question_id"] for j in jobs] == [f"B{i}" for i in range(1, 11)]
+    assert all(j["extra"] == {"dataset": "blind_10_20261227"} for j in jobs)
+
 
 def test_mark_stale_running_runs(tmp_path: Path):
     runs_dir = tmp_path / "runs"

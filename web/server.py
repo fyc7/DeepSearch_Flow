@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 from typing import Optional
@@ -98,8 +99,9 @@ class RunRequest(BaseModel):
 
 
 class EvalRequest(BaseModel):
-    limit: int = Field(default=11, ge=1, le=11)
-    question_ids: Optional[list[str]] = Field(default=None, min_length=1, max_length=11)
+    limit: int = Field(default=11, ge=1, le=100)
+    dataset: str = ""
+    question_ids: Optional[list[str]] = Field(default=None, min_length=1, max_length=100)
     max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
     max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
     max_total_seconds: Optional[float] = Field(default=None, ge=30, le=3600)
@@ -291,7 +293,28 @@ async def api_start_eval(req: EvalRequest):
     if not runtime_cfg.lead_model.api_key:
         raise HTTPException(status_code=400, detail="缺少 DASHSCOPE_API_KEY，请先配置 DeepSearch_Flow/.env")
     manager.cfg = runtime_cfg
-    rows = load_questions(runtime_cfg)
+    ds_name = req.dataset.strip()
+    if ds_name:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", ds_name):
+            raise HTTPException(status_code=422, detail="非法数据集名称")
+        ds_path = runtime_cfg.data_dir / f"{ds_name}.jsonl"
+        if not ds_path.exists():
+            raise HTTPException(status_code=404, detail=f"未找到数据集: {ds_name}")
+        rows = []
+        for idx, line in enumerate(ds_path.read_text(encoding="utf-8").splitlines(), start=1):
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            rows.append(
+                {
+                    "question_id": str(obj.get("question_id") or f"Q{idx}").strip().upper(),
+                    "question": str(obj.get("question") or ""),
+                    "answer": str(obj.get("answer") or ""),
+                }
+            )
+    else:
+        rows = load_questions(runtime_cfg)
     if req.question_ids is not None:
         selected = [qid.strip().upper() for qid in req.question_ids]
         by_id = {q["question_id"]: q for q in rows}
@@ -308,11 +331,13 @@ async def api_start_eval(req: EvalRequest):
             "max_total_steps": req.max_total_steps,
             "max_total_tool_calls": req.max_total_tool_calls,
             "max_total_seconds": req.max_total_seconds,
+            "extra": {"dataset": ds_name} if ds_name else {},
         }
         for r in rows
     ]
     try:
-        label = "复测 " + " / ".join(selected) if req.question_ids else f"验收 {len(jobs)} 题"
+        prefix = f"[{ds_name}] " if ds_name else ""
+        label = prefix + ("复测 " + " / ".join(selected) if req.question_ids else f"验收 {len(jobs)} 题")
         info = manager.start_jobs(jobs, label=label)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc))

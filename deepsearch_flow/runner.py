@@ -419,6 +419,7 @@ async def execute_run(
     fetcher: Optional[Any] = None,
     cancel_event: Optional[asyncio.Event] = None,
     on_emitter: Optional[Callable[[TraceEmitter], None]] = None,
+    extra: Optional[dict[str, Any]] = None,
 ) -> RunSummary:
     rid = run_id or _new_run_id(question_id or "custom")
     ws = RunWorkspace(cfg.runs_dir, rid)
@@ -428,6 +429,7 @@ async def execute_run(
     if on_emitter is not None:
         on_emitter(emitter)
 
+    extra_dict = dict(extra or {})
     summary = RunSummary(
         run_id=ws.run_id,
         question=question,
@@ -438,6 +440,7 @@ async def execute_run(
         parent_run_id=parent_run_id,
         resumed_from_step=resume_checkpoint_step,
         app_version=resolve_app_version(),
+        extra=extra_dict,
     )
     ws.save_meta(summary)
     guardrails_eff = dataclasses.replace(
@@ -460,6 +463,7 @@ async def execute_run(
             "lead_model": cfg.lead_model.model,
             "flash_model": cfg.flash_model.model,
             "app_version": summary.app_version,
+            "dataset": str(extra_dict.get("dataset") or ""),
             "max_total_tool_calls": guardrails_eff.max_total_tool_calls,
             "max_total_steps": guardrails_eff.max_total_steps,
             "max_total_seconds": guardrails_eff.max_total_seconds,
@@ -672,6 +676,7 @@ class BatchManager:
                         max_total_seconds=job.get("max_total_seconds"),
                         cancel_event=self.cancel_event,
                         on_emitter=_hook,
+                        extra=job.get("extra"),
                     )
                     self.batch_info["done"] += 1
                     self.batch_info["run_ids"].append(summary.run_id)
