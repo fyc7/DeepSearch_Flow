@@ -220,3 +220,21 @@ def test_dedupe_issues_merges_parenthetical_paraphrases():
     a = "互作集合存在两套不一致来源（来源甲6条 vs 文献2条），二者未交叉核对，差集判定可能受影响"
     b = "互作集合两套来源存在不一致，二者未交叉核对，差集判定可能受影响"
     assert len(dedupe_issues([a, b])) == 1
+
+
+async def test_mentor_progress_guard_catches_zero_gain_round():
+    # 有未决缺口且本轮零新引用、零账本变化、零关闭缺口时，即使模型自评 progress 也必须纠正为 stagnation
+    prev = {"phase": "watch", "round": 1, "open_issues": ["核心桥接缺口未闭合"], "streak": 1}
+
+    async def ask(_prompt):
+        return {"on_track": "on_track", "cause": "progress", "reason": "空转但模型误判为进展"}
+
+    _, _, rec = await review_round(
+        ask=ask, can_diagnose=lambda: False, constraints=["条件"], question="问题",
+        summary="", previous_items=[fact(1)], hypotheses=[fact(1)],
+        rejected_clues=[], citations=registry(), history=[], reviews=[prev],
+        facts=dict(new_citation_ids=[], source_errors=[], tool_calls=0),
+        round_no=2, prev_streak=1,
+    )
+    assert rec["cause"] == "stagnation" and rec["on_track"] == "stalled"
+    assert rec["streak"] == 2 and rec["intervened"] is True

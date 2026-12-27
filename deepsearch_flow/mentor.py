@@ -21,7 +21,9 @@ SHARED_RUBRIC_RULES = """统一选猜与方向决策标尺（Shared Rubric · �
 - 正交与原子性：每次只推进 **1 个最小原子事实**，且与已选/已降级/已排除方向尽量不重合。"""
 
 MENTOR_WATCH_PROMPT = """你是独立旁观老师，每轮轻量审查（不替 Lead 重做计划）。
-看原题、上轮遗留问题、本轮实际搜索与新增原文：哪条硬约束获得实质进展？数量增加或重复证明旧事实均属停滞。
+看原题、上轮遗留问题、本轮实际搜索与新增原文：先分清「真进展」与「假进展」——
+- **真进展（`progress`）**：核心未闭环缺口（`open_issues`）真正缩小/关闭，或新原文锁定/排除了关键候选。
+- **假进展（`stagnation` / `missing_evidence`）**：重复确认已 `verified` 的背景约束、仅新增引用数量但未碰触关键缺口、或未获正文的空搜（“未搜到 ≠ 有效消元”）。
 顺手核对现有 `verified` 账本：错/矛盾/缺撑的用 `demote` 下架或 `replace` 修正；同实体高度重复的用 `merge` 合并。
 只输出 JSON。on_track 取 on_track / ready_to_finish / stalled / drifting；
 cause 取 progress / missing_evidence / method_failure / stagnation / fact_conflict / entity_mismatch；
@@ -135,7 +137,17 @@ async def review_round(
     last = {h["id"]: h for h in previous_items}
     roots = {h["id"] for h in items if h["id"] in last and last[h["id"]]["status"] == "verified"
              and (h["status"] != "verified" or h["claim"] != last[h["id"]]["claim"])}
-    facts = dict(facts, changes=_observations(previous_items, items))
+    newly_settled = [
+        h["id"] for h in items
+        if h["status"] in ("verified", "discarded") and last.get(h["id"], {}).get("status") != h["status"]
+    ]
+    already_verified = [h["id"] for h in previous_items if h.get("status") == "verified"]
+    facts = dict(
+        facts,
+        changes=_observations(previous_items, items),
+        newly_settled_ids=newly_settled,
+        already_verified_ids=already_verified,
+    )
     touched = [cid for change in facts["changes"] for cid in change["citation_ids"]]
     prior_issues = previous.get("open_issues", [])
     last_align = next((r for r in reversed(reviews) if r.get("phase") == "final_align"
@@ -175,6 +187,18 @@ async def review_round(
     if not light:
         cause = "unavailable"
     issues, closed = update_issues(prior_issues, light, citations)
+    # 硬护栏：仍有未决缺口且本轮零新引用、零状态变化、零关闭缺口、零账本修订时，禁止误判为“真进展”（progress）
+    if (
+        light
+        and cause == "progress"
+        and prior_issues
+        and not closed
+        and not facts["changes"]
+        and not facts.get("new_citation_ids")
+        and not rows(light.get("ledger_ops"))
+    ):
+        cause = "stagnation"
+        status = "stalled"
     items, rejected_clues, applied = apply_ledger_ops(
         ops=light.get("ledger_ops"), hypotheses=items, rejected_clues=rejected_clues,
         citations=citations, round_no=round_no)

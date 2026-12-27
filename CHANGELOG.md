@@ -14,6 +14,13 @@ git revert <commit_sha>
 
 ---
 
+## v0.7.9 (2026-12-27) — 拧紧老师「真进展 vs 假进展」标尺
+
+- **明确区分真/假进展**（`mentor.py`）：在 `MENTOR_WATCH_PROMPT` 明确“只有 `open_issues` 实质缩小/关闭或核心候选获得锁定/排除证据才算 `progress`；重复确认已 `verified` 背景约束或未获正文空搜（未搜到 ≠ 有效消元）一律算 `stagnation/missing_evidence`”；向 `facts` 显式注入 `newly_settled_ids` 与 `already_verified_ids`。
+- **零增益误判硬护栏**（`mentor.py`）：仍有 `open_issues` 且本轮零新引用、零假设变动、零关闭缺口、零账本修订时，代码自动将误判的 `progress` 修正为 `stagnation/stalled`，防止 `streak` 被假清零而错过“跳出死胡同”诊断。
+
+---
+
 ## v0.7.8 (2026-12-27) — 重排硬分类封顶 + 摘要窗口放宽 + 跨隔间死页零成本去重
 
 - **门限对齐与摘要放宽**（`tools/rerank.py`）：放行门限由 `>= 3.0` 对齐至 **`>= 5.0`**（保留第 1 名保底），摘要截断窗口由 `220` 字放宽至 **`500` 字**（落盘 `550` 字）。
