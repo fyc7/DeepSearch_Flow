@@ -1,0 +1,14 @@
+# NOTICE & 致谢声明
+
+DeepSearch_Flow 是一个基于以下开源思想与基线工作进行独立架构演进与实验验证的研究学习项目：
+
+1. **DeerFlow（ByteDance / deer-flow）**
+   - 本项目借鉴并“瘦身移植”了 DeerFlow 2.2 的核心工程思想：Lead 主控调度、子代理隔间隔离、洋葱式中间件护栏、渐进式 Skills 索引与本地三抽屉工作区契约。
+   - **重要边界说明**：DeepSearch_Flow 为纯 Python 轻量版，不包含 Docker / Bash / Python 代码执行沙盒；代码为独立重写，未直接打包上游完整仓库。
+
+2. **DeepSearch_Agent（本地早期基线学习项目）**
+   - 保留原 `DeepSearch_Agent` 作为对照基线；本项目在其多跳检索经验上重构了 `brief_plan` 硬约束隔离、猜测账本 DAG、全文关键词选段、实证别名保留、引用注册表 `[C#]` 与双闸门终审机制。
+
+3. **评测数据集与外部服务声明**
+   - 当前版本仅提供自建盲测样例和历史汇总指标。GAIA 数据请依许可自行获取，保存在本地。运行方法见 [复现指南](docs/04-reproduction/README.md)。
+   - DeepSeek、Linkup、Exa、Tavily、Serper、Jina Reader、Bright Data、DuckDuckGo 等服务均为外部独立平台，费用、配额与服务条款以各平台官方为准。

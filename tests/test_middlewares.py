@@ -56,7 +56,7 @@ def test_subagent_limit_caps_and_blocks_recursion():
 async def test_summarization_preserves_tool_pairs():
     class _FakeFlash:
         async def ainvoke(self, messages):
-            return AIMessage(content="- 已确认母公司：腾讯\n- 已实证别名：Bucky / 雄鹿 / 重炮 [C1]")
+            return AIMessage(content="- 已确认母公司：青屿\n- 已实证别名：Luma / 星烛 / 流萤 [C1]")
 
     msgs = [
         HumanMessage(content="q"),
@@ -71,7 +71,7 @@ async def test_summarization_preserves_tool_pairs():
         msgs, existing_summary="", cfg=cfg, flash_llm=_FakeFlash()
     )
     assert triggered is True
-    assert "雄鹿" in summary
+    assert "星烛" in summary
     # 绝不以孤立 ToolMessage 开头
     assert not isinstance(recent[0], ToolMessage)
 

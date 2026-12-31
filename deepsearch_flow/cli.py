@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""命令行入口：支持单题运行、11 题验收、按次数重跑、断点续跑与启动 Web Trace 工作台。"""
+"""命令行入口：支持单题运行、题集验收、按次数重跑、断点续跑与启动 Web Trace 工作台。"""
 from __future__ import annotations
 
 import argparse
@@ -20,8 +20,8 @@ def main() -> None:
     p_ui.add_argument("--host", default="")
     p_ui.add_argument("--port", type=int, default=0)
 
-    p_run = sub.add_parser("run", help="运行单题（按 Q1~Q11 或自定义问题）")
-    p_run.add_argument("--qid", default="Q4", help="validation.jsonl 题号，如 Q4")
+    p_run = sub.add_parser("run", help="运行单题（按 题号 或自定义问题）")
+    p_run.add_argument("--qid", default="Q4", help="当前题集题号，如 Q4")
     p_run.add_argument("--question", default="", help="自定义问题（优先级高于 --qid）")
     p_run.add_argument("--repeat", type=int, default=1, help="连续重跑次数")
 
@@ -29,7 +29,7 @@ def main() -> None:
     p_resume.add_argument("--parent", required=True, help="源 run_id")
     p_resume.add_argument("--step", required=True, help="断点名，如 01_after_brief")
 
-    p_eval = sub.add_parser("eval", help="运行 validation.jsonl 全部 11 题")
+    p_eval = sub.add_parser("eval", help="运行当前题集，默认最多 11 题")
     p_eval.add_argument("--limit", type=int, default=11)
 
     args = parser.parse_args()
@@ -90,8 +90,10 @@ def main() -> None:
                     ground_truth=row["answer"],
                 )
                 out.append(res.model_dump())
-            passed = sum(1 for r in out if r.get("exact_match") is True)
-            print(f"\n完成 {len(out)} 题 | 准精确匹配: {passed}/{len(out)}")
+            scored = [r for r in out if r.get("exact_match") is not None]
+            passed = sum(r["exact_match"] is True for r in scored)
+            em = f"{passed}/{len(scored)}" if scored else "无可评分答案"
+            print(f"\n完成 {len(out)} 题 | 准精确匹配: {em}")
 
         asyncio.run(_go_eval())
 

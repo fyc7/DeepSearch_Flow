@@ -9,22 +9,26 @@ import json
 import re
 from typing import Any, Optional
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 
 from ..config import extract_token_usage
 from ..schemas import RankedSearchResult, SearchResult
 
-RERANK_PROMPT = """你是搜索结果重排过滤器。先硬分类，再按刻度打 0~10 分。
-问题：{question} | 任务：{objective} | 查询：{query}
-候选：
-{candidates}
+RERANK_SYSTEM = """你是搜索结果重排过滤器。先硬分类，再按刻度打 0~10 分。
 
 硬分类：
 - `page_type`：`article/official/paper/wiki`（实质页）或 `catalog/shop/homepage/ad`（目录/商城/首页/广告）。
 - `coverage`：`both`（有望连两端或含答案）/ `single`（仅单端）/ `none`（无关/同名噪音）。
 刻度：8~10=`both`实质页高概率命中；5~7=实质页有较明确线索；3~4=`single`或`catalog/homepage`；0~2=`none`或`shop/ad`。
 只输出 JSON 数组：
-[{{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "简短理由"}}]"""
+[{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "简短理由"}]"""
+
+RERANK_USER = """问题：{question}
+任务：{objective} | 查询：{query}
+候选：
+{candidates}"""
+
+RERANK_PROMPT = RERANK_SYSTEM.replace("{", "{{").replace("}", "}}") + "\n\n" + RERANK_USER
 
 _LOW_VALUE_PAGE_TYPES = {"shop", "catalog", "homepage", "ad"}
 
@@ -93,14 +97,14 @@ async def rerank_search_results(
 
     scored_map: dict[int, tuple[float, str, str, str]] = {}
     if flash_llm is not None:
-        prompt = RERANK_PROMPT.format(
+        user_prompt = RERANK_USER.format(
             question=question,
             objective=objective,
             query=query,
             candidates="\n".join(lines),
         )
         try:
-            resp = await flash_llm.ainvoke([HumanMessage(content=prompt)])
+            resp = await flash_llm.ainvoke([SystemMessage(content=RERANK_SYSTEM), HumanMessage(content=user_prompt)])
             if token_sink is not None:
                 token_sink(extract_token_usage(resp))
             arr = _extract_json_array(str(getattr(resp, "content", "") or ""))

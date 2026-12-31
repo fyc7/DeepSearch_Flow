@@ -35,18 +35,18 @@
         <input id="max-tools-input" type="number" min="1" max="500" value="45" />
       </div>
       <button id="btn-run" class="btn btn-primary">运行 / 重跑</button>
-      <button id="btn-eval" class="btn btn-ghost">跑 11 题验收</button>
+      <button id="btn-eval" class="btn btn-ghost">运行题集</button>
       <button id="btn-stop" class="btn btn-danger" disabled>停止</button>
       <span class="status-dot" id="batch-status" title="空闲">空闲</span>
     </div>
   </header>
 
   <main class="shell" id="main-shell">
-    <!-- 左栏：运行历史 & 11 题总览 -->
+    <!-- 左栏：运行历史 & 题集总览 -->
     <aside class="pane pane-left">
       <div class="pane-tabs">
         <button class="tab-btn active" data-left-tab="runs">运行历史</button>
-        <button class="tab-btn" data-left-tab="matrix">11 题对照</button>
+        <button class="tab-btn" data-left-tab="matrix">题集对照</button>
         <button class="tab-btn" data-left-tab="lineage">血缘图</button>
       </div>
       <div class="pane-body" id="left-runs-view"></div>
@@ -61,7 +61,7 @@
       <div class="run-header" id="run-header">
         <div class="empty-hero">
           <h2>选择一个运行记录，或点击右上角启动新测试</h2>
-          <p>左侧查看历史记录与 11 题验收矩阵，中间展开 Lead → 子代理隔间执行瀑布图，右侧核查重排打分、搜索报错与引用凭证。</p>
+          <p>左侧查看历史记录与 题集验收矩阵，中间展开 Lead → 子代理隔间执行瀑布图，右侧核查重排打分、搜索报错与引用凭证。</p>
         </div>
       </div>
       <div class="trace-toolbar hidden" id="trace-toolbar">

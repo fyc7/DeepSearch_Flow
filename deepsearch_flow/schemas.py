@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class SearchResult(BaseModel):
@@ -47,6 +47,7 @@ class Document(BaseModel):
     content: str = ""
     fetcher: str = ""
     quality: str = "ok"
+    _source_ref: str = PrivateAttr(default="")
 
 
 class CitationRecord(BaseModel):
@@ -63,6 +64,7 @@ class CitationRecord(BaseModel):
 
 
 class CompressedEvidence(BaseModel):
+    _model_text: str = PrivateAttr(default="")
     url: str
     title: str = ""
     bullets: list[str] = Field(default_factory=list)

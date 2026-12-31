@@ -106,6 +106,7 @@ class EvalRequest(BaseModel):
     max_total_steps: Optional[int] = Field(default=None, ge=1, le=200)
     max_total_tool_calls: Optional[int] = Field(default=None, ge=1, le=500)
     max_total_seconds: Optional[float] = Field(default=None, ge=30, le=3600)
+    concurrency: int = Field(default=1, ge=1, le=4)
 
 
 class ResumeRequest(BaseModel):
@@ -148,8 +149,8 @@ async def api_overview():
     return {
         "current_version": resolve_app_version(),
         "models": {
-            "lead": cfg.lead_model.model,
-            "flash": cfg.flash_model.model,
+            "lead": cfg.lead_model.active_model,
+            "flash": cfg.flash_model.active_model,
         },
         "guardrails": {
             "max_subagent_concurrency": cfg.guardrails.max_subagent_concurrency,
@@ -353,7 +354,7 @@ async def api_start_eval(req: EvalRequest):
     try:
         prefix = f"[{ds_name}] " if ds_name else ""
         label = prefix + ("复测 " + " / ".join(selected) if req.question_ids else f"验收 {len(jobs)} 题")
-        info = manager.start_jobs(jobs, label=label)
+        info = manager.start_jobs(jobs, label=label, concurrency=req.concurrency)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     return info

@@ -7,7 +7,10 @@
 """
 from __future__ import annotations
 
+from . import observations as obs
+
 import asyncio
+import hashlib
 import json
 import re
 import time
@@ -19,12 +22,12 @@ from langchain_core.tools import tool
 from .config import FlowConfig, extract_token_usage, is_content_filtered
 from .events import TraceEmitter
 from .middlewares import BudgetGuard, repair_dangling_tool_calls, strip_task_tool
-from .schemas import CitationRecord, Document, HypothesisItem, ResearchBrief, SearchBatch, SubagentResult
+from .schemas import CitationRecord, CompressedEvidence, Document, HypothesisItem, ResearchBrief, SearchBatch, SubagentResult
 from .skills import SkillRegistry
 from .tools.academic import search_academic
 from .tools.citations import CitationRegistry
 from .tools.compress import compress_document
-from .tools.fetch_tool import HybridFetcher, JinaReaderFetcher, SimpleFetcher
+from .tools.fetch_tool import HybridFetcher, JinaReaderFetcher, SimpleFetcher, select_passages
 from .tools.rerank import rerank_search_results
 from .tools.search_tool import MultiSourceSearcher
 from .workspace import RunWorkspace
@@ -102,6 +105,15 @@ def _cache_doc(url_cache: Optional[dict[str, Document]], nu: str, doc: Document)
         url_cache[nu] = doc
 
 
+def _objective_key(obj: str) -> str:
+    return re.sub(r"\s+", " ", (obj or "").strip().lower())
+
+
+def _doc_sig(doc: Document) -> str:
+    digest = hashlib.sha1((doc.content or "").encode("utf-8")).hexdigest()[:16]
+    return f"{doc.quality or 'ok'}|{digest}"
+
+
 async def execute_search_pipeline(
     *,
     query: str,
@@ -122,8 +134,10 @@ async def execute_search_pipeline(
     source_errors_acc: dict[str, str],
     dead_urls: Optional[set[tuple[str, str]]] = None,
     url_cache: Optional[dict[str, Document]] = None,
+    compress_cache: Optional[dict[tuple[str, str, str], CompressedEvidence]] = None,
     batch_override: Optional[SearchBatch] = None,
     source_tag: str = "",
+    reranker: Optional[Callable] = None,
 ) -> tuple[str, list[str], dict[str, list[str]]]:
     """原子检索流水线：多源搜索(快照+报错透传) → 快模型重排 → 并发抓取 → 压缩提别名与引文 → 登记引用。"""
     t0 = time.perf_counter()
@@ -157,6 +171,7 @@ async def execute_search_pipeline(
     )
 
     if not batch.results:
+        obs.search(batch, objective, parent_span_id)
         payload: dict[str, Any] = {"query": query, "empty_reason": batch.empty_reason, "evidence": []}
         if batch.source_errors:
             payload["source_errors"] = batch.source_errors
@@ -176,6 +191,7 @@ async def execute_search_pipeline(
         candidates = kept_candidates
 
     if not candidates:
+        obs.search(batch, objective, parent_span_id)
         payload = {
             "query": query,
             "note": f"本查询命中的 {skipped_dead} 条 URL 在本轮运行前序已全文核查判定无关，已零成本跳过",
@@ -185,7 +201,7 @@ async def execute_search_pipeline(
         return json.dumps(payload, ensure_ascii=False), [], {}
 
     t_rr = time.perf_counter()
-    ranked = await rerank_search_results(
+    ranked = await (reranker or rerank_search_results)(
         flash_llm,
         question=question,
         objective=objective,
@@ -221,6 +237,7 @@ async def execute_search_pipeline(
             seen_urls.add(norm)
         to_fetch.append(item)
 
+    obs.search(batch, objective, parent_span_id, ranked, to_fetch, candidates)
     if not to_fetch:
         payload = {
             "query": query,
@@ -281,7 +298,7 @@ async def execute_search_pipeline(
             outer_timeout = cfg.retrieval.fetch_timeout_s * max(1, min(n_fetchers, 2)) + 5.0
             try:
                 doc = await asyncio.wait_for(
-                    fetcher.fetch(item.url, query=f"{objective} {query}"),
+                    fetcher.fetch(item.url, query=None),
                     timeout=outer_timeout,
                 )
             except Exception as exc:
@@ -370,14 +387,29 @@ async def execute_search_pipeline(
                         },
                     )
 
-        ev = await compress_document(
-            flash_llm,
-            question=question,
-            objective=objective,
-            doc=doc,
-            max_doc_chars=cfg.retrieval.compress_max_doc_chars,
-            token_sink=token_sink,
-        )
+        # 首次抓取和命中缓存都从全文选段。压缩缓存只复用本次目标下相同选段的证据。
+        source_ref = obs.source(doc.content)
+        source_chars = len(doc.content)
+        doc = await asyncio.to_thread(select_passages, doc, f"{objective} {query}", cfg.retrieval)
+        ckey = (nu, _objective_key(objective), _doc_sig(doc))
+        compressed_from_cache = False
+        if compress_cache is not None and ckey[0] and ckey in compress_cache:
+            ev = compress_cache[ckey]
+            compressed_from_cache = True
+        else:
+            obs.compress_input.set(None)
+            ev = await compress_document(
+                flash_llm,
+                question=question,
+                objective=objective,
+                doc=doc,
+                max_doc_chars=cfg.retrieval.compress_max_doc_chars,
+                token_sink=token_sink,
+            )
+            if compress_cache is not None and ckey[0]:
+                compress_cache[ckey] = ev
+            if obs.enabled():
+                ev._model_text = obs.compress_input.get() or ""
         registered_cids: list[str] = []
         if ev.relevant:
             quotes = ev.quotes or (ev.bullets[:2] if ev.bullets else [])
@@ -397,6 +429,11 @@ async def execute_search_pipeline(
             nu = MultiSourceSearcher._normalize_url(item.url)
             if nu:
                 dead_urls.add((q_key, nu))
+        if obs.enabled():
+            obs.record("page", parent=parent_span_id, url=item.url, objective=objective, query=query,
+                       source=source_ref, quality=doc.quality, selected=obs.page_input(source_ref, doc.content),
+                       model_input=ev._model_text, compressed=ev.model_dump(), citations=registered_cids,
+                       delivered=dict(bullets=ev.bullets, quotes=ev.quotes, aliases=ev.aliases) if ev.relevant else {})
         emitter.emit(
             "fetch_compress",
             span_id=f"{span_id}_fc_{abs(hash(item.url)) % 9999}",
@@ -410,6 +447,9 @@ async def execute_search_pipeline(
                 "fetcher": doc.fetcher,
                 "quality": doc.quality,
                 "relevant": ev.relevant,
+                "source_chars": source_chars,
+                "input_chars": len(doc.content),
+                "compressed_from_cache": compressed_from_cache,
                 "bullets": ev.bullets,
                 "aliases": ev.aliases,
                 "quotes": ev.quotes,
@@ -483,6 +523,7 @@ async def run_subagent(
     cancel_event: Optional[asyncio.Event] = None,
     dead_urls: Optional[set[tuple[str, str]]] = None,
     url_cache: Optional[dict[str, Document]] = None,
+    compress_cache: Optional[dict[tuple[str, str, str], CompressedEvidence]] = None,
     seen_queries: Optional[set[str]] = None,
 ) -> tuple[SubagentResult, dict[str, Any]]:
     """在独立隔间运行 explorer 或 verifier 子代理，强制超时隔离并禁止递归派生。
@@ -587,6 +628,7 @@ async def run_subagent(
             source_errors_acc=source_errors_acc,
             dead_urls=dead_urls,
             url_cache=url_cache,
+            compress_cache=compress_cache,
         )
         for cid in cids:
             if cid not in cids_seen:
@@ -650,6 +692,7 @@ async def run_subagent(
             source_errors_acc=source_errors_acc,
             dead_urls=dead_urls,
             url_cache=url_cache,
+            compress_cache=compress_cache,
             batch_override=acad_batch,
             source_tag="学术",
         )
@@ -690,25 +733,20 @@ async def run_subagent(
         for h in brief.hypotheses
         if h.status == "verified" and not h.needs_relevance_check and not h.review_required
     ]
+    # v0.8.12 (PC-3): 同题恒定项全部前移以共享跨隔间 Prefix Cache，易变项沉底
     context_lines = [
         f"原始问题：{question}",
         f"硬约束（只读铁律）：{'；'.join(brief.hard_constraints) or '详见原题'}",
-        f"当前子任务：{instruction}",
     ]
     if brief.target_ref or brief.entities:
         context_lines.append(
             "原题实体槽位与回指："
-            + json.dumps({"target_ref": brief.target_ref, "entities": brief.entities}, ensure_ascii=False)
+            + json.dumps({"entities": brief.entities, "target_ref": brief.target_ref}, ensure_ascii=False, sort_keys=True)
         )
     if re.search(r"[\u4e00-\u9fff]", question):
         context_lines.append("【语种平衡提示】：原题包含非英文表述，请勿仅用单一外文连续检索，保留原题语种的并行查询。")
     if verified_hyps:
         context_lines.append("已核实事实（可放心引用）：\n" + "\n".join(verified_hyps))
-    if avoid_scope:
-        context_lines.append(
-            "【本轮临时避让范围 — 以下猜测本轮已有 verifier 核验，请探索它们之外的盲区/独立约束（≠永久拉黑）】：\n"
-            + "\n".join(f"- {a}" for a in avoid_scope)
-        )
     if rejected_clues:
         dead_lines = [
             f"- {rc.get('pattern', '')}（原因：{str(rc.get('reason', ''))[:80]}，引用：{','.join(rc.get('citation_ids') or [])}）"
@@ -717,13 +755,19 @@ async def run_subagent(
         context_lines.append(
             "【已证伪死胡同清单 — 均已有确凿冲突证据，禁止再重复搜索这些组合/方向】：\n" + "\n".join(dead_lines)
         )
+    if avoid_scope:
+        context_lines.append(
+            "【本轮临时避让范围 — 以下猜测本轮已有 verifier 核验，请探索它们之外的盲区/独立约束（≠永久拉黑）】：\n"
+            + "\n".join(f"- {a}" for a in avoid_scope)
+        )
     if focus_entity:
         context_lines.append(f"重点核验对象：{focus_entity}")
+    context_lines.append(f"当前子任务：{instruction}")
     if context_mode == "snapshot":
         if snapshot_summary.strip():
             context_lines.append(f"阶段精简快照（snapshot）：\n{snapshot_summary.strip()}")
         if known_aliases:
-            context_lines.append(f"已知实证别名：{json.dumps(known_aliases, ensure_ascii=False)}")
+            context_lines.append(f"已知实证别名：{json.dumps(known_aliases, ensure_ascii=False, sort_keys=True)}")
 
     messages: list[Any] = [SystemMessage(content=sys_prompt), HumanMessage(content="\n".join(context_lines))]
     max_turns = 5 if agent_type == "explorer" else 4
@@ -969,13 +1013,18 @@ async def run_subagent(
     return result, extra_meta
 
 
-HYPOTHESIS_VERIFY_PROMPT = """你是轻量猜测核验员，仅依据本轮检索证据裁决原子猜测。
-原题：{question}
+HYPOTHESIS_VERIFY_SYSTEM = (
+    "你是轻量猜测核验员，仅依据本轮检索证据裁决原子猜测。\n"
+    + VERIFY_CORE_RULES
+    + "\n只输出合法 JSON：\n"
+    '{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "≤120字依据", "citation_ids": ["C1"], "rewrite_queries": []}'
+)
+
+HYPOTHESIS_VERIFY_USER = """原题：{question}
 猜测 ({hid})：{claim} | 对应约束：{mapped_constraint} | 次数：{attempts}/{max_attempts}
-证据：{evidence_json}
-""" + VERIFY_CORE_RULES + """
-只输出合法 JSON：
-{{"verdict": "supported|rejected|insufficient", "conflict_confirmed": false, "rejected_pattern": "", "confirmed_subclaim": "", "remaining_subclaim": "", "summary": "≤120字依据", "citation_ids": ["C1"], "rewrite_queries": []}}"""
+证据：{evidence_json}"""
+
+HYPOTHESIS_VERIFY_PROMPT = HYPOTHESIS_VERIFY_SYSTEM.replace("{", "{{").replace("}", "}}") + "\n\n" + HYPOTHESIS_VERIFY_USER
 
 
 async def verify_hypothesis_item(
@@ -1000,6 +1049,7 @@ async def verify_hypothesis_item(
     cancel_event: Optional[asyncio.Event] = None,
     dead_urls: Optional[set[tuple[str, str]]] = None,
     url_cache: Optional[dict[str, Document]] = None,
+    compress_cache: Optional[dict[tuple[str, str, str], CompressedEvidence]] = None,
     seen_queries: Optional[set[str]] = None,
 ) -> tuple[HypothesisItem, dict[str, str], dict[str, list[str]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """阶梯式猜测核验（B 组）：前 2 次轻量快查；仅无网络报错仍未决且达最终次时自动升档为深度 verifier。"""
@@ -1072,6 +1122,7 @@ async def verify_hypothesis_item(
             cancel_event=cancel_event,
             dead_urls=dead_urls,
             url_cache=url_cache,
+            compress_cache=compress_cache,
             seen_queries=seen_queries,
         )
         verdict = res.verdict or "insufficient"
@@ -1109,10 +1160,11 @@ async def verify_hypothesis_item(
             source_errors_acc=source_errors_acc,
             dead_urls=dead_urls,
             url_cache=url_cache,
+            compress_cache=compress_cache,
         )
         out_cids = list(cids)
         try:
-            prompt = HYPOTHESIS_VERIFY_PROMPT.format(
+            user_prompt = HYPOTHESIS_VERIFY_USER.format(
                 question=question,
                 hid=hypothesis.id,
                 claim=hypothesis.claim,
@@ -1121,7 +1173,7 @@ async def verify_hypothesis_item(
                 max_attempts=hypothesis.max_attempts,
                 evidence_json=ev_json[:4500],
             )
-            resp = await flash_llm.ainvoke([HumanMessage(content=prompt)])
+            resp = await flash_llm.ainvoke([SystemMessage(content=HYPOTHESIS_VERIFY_SYSTEM), HumanMessage(content=user_prompt)])
             token_sink(extract_token_usage(resp))
             if is_content_filtered(resp):
                 verdict = "insufficient"

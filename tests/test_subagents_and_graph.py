@@ -35,12 +35,12 @@ class _FakeBoundLead:
         if self.calls == 1:
             return AIMessage(
                 content=(
-                    '{"core_question":"找格斗手游","answer_format":"游戏名",'
-                    '"hard_constraints":["腾讯代理格斗手游","武器与角色同名"],'
+                    '{"core_question":"找冒险手游","answer_format":"游戏名",'
+                    '"hard_constraints":["青屿代理冒险手游","武器与角色同名"],'
                     '"hypotheses":['
-                    '{"id":"H1","claim":"Riot FPS 为 Valorant 且 Bucky 别名重炮","mapped_constraint":"武器与角色同名","suggested_query":"Valorant Bucky 重炮"},'
-                    '{"id":"H2","claim":"武器是近战刀/匕首","mapped_constraint":"武器与角色同名","suggested_query":"Valorant melee knife"},'
-                    '{"id":"H3","claim":"应被简报阶段截断的第3条猜测","mapped_constraint":"腾讯代理格斗手游"}'
+                    '{"id":"H1","claim":"River FPS 为 SkyHarbor 且 Luma 别名流萤","mapped_constraint":"武器与角色同名","suggested_query":"SkyHarbor Luma 流萤"},'
+                    '{"id":"H2","claim":"武器是近战刀/匕首","mapped_constraint":"武器与角色同名","suggested_query":"SkyHarbor melee knife"},'
+                    '{"id":"H3","claim":"应被简报阶段截断的第3条猜测","mapped_constraint":"青屿代理冒险手游"}'
                     '],"plan_steps":["2+1 节拍"],"done_criteria":["全链实证"]}'
                 )
             )
@@ -69,7 +69,7 @@ class _FakeBoundLead:
                             "rationale": "缺一条约束先试试",
                             "citation_ids": ["C1"],
                             "constraint_checklist": [
-                                {"constraint": "腾讯代理格斗手游", "status": "verified", "evidence": "ok", "citation_id": "C1"},
+                                {"constraint": "青屿代理冒险手游", "status": "verified", "evidence": "ok", "citation_id": "C1"},
                                 {"constraint": "武器与角色同名", "status": "unverified", "evidence": "缺证", "citation_id": ""},
                             ],
                         },
@@ -84,11 +84,11 @@ class _FakeBoundLead:
                     "name": "submit_answer",
                     "args": {
                         "final_answer": "星桥纪",
-                        "rationale": "腾讯代理《星桥纪》43岁教官重炮与 Valorant 武器 Bucky/重炮同名 [C1]",
+                        "rationale": "青屿代理《星桥纪》领航员流萤与 SkyHarbor 武器 Luma/流萤同名 [C1]",
                         "citation_ids": ["C1"],
                         "constraint_checklist": [
-                            {"constraint": "腾讯代理格斗手游", "status": "verified", "evidence": "腾讯代理星桥纪", "citation_id": "C1"},
-                            {"constraint": "武器与角色同名", "status": "verified", "evidence": "Bucky 早期译名重炮", "citation_id": "C1"},
+                            {"constraint": "青屿代理冒险手游", "status": "verified", "evidence": "青屿代理星桥纪", "citation_id": "C1"},
+                            {"constraint": "武器与角色同名", "status": "verified", "evidence": "Luma 早期译名流萤", "citation_id": "C1"},
                         ],
                     },
                 }
@@ -112,7 +112,7 @@ class _FakeResumeLead:
                         "rationale": "续跑验证通过 [C1]",
                         "citation_ids": ["C1"],
                         "constraint_checklist": [
-                            {"constraint": "腾讯代理格斗手游", "status": "verified", "evidence": "ok", "citation_id": "C1"},
+                            {"constraint": "青屿代理冒险手游", "status": "verified", "evidence": "ok", "citation_id": "C1"},
                             {"constraint": "武器与角色同名", "status": "verified", "evidence": "ok", "citation_id": "C1"},
                         ],
                     },
@@ -134,27 +134,27 @@ class _FakeFlash:
             return AIMessage(content='[{"index":1,"score":9.5,"reason":"权威条目"}]')
         if "严谨的事实提取专家" in text:
             return AIMessage(
-                content='{"relevant":true,"bullets":["Valorant 霰弹枪 Bucky 国服称雄鹿，早期称重炮"],"aliases":["Bucky: 雄鹿 / 重炮"],"quotes":["Bucky 在中文语境中称雄鹿，早期译作重炮。"]}'
+                content='{"relevant":true,"bullets":["SkyHarbor 霰弹枪 Luma 国服称星烛，早期称流萤"],"aliases":["Luma: 星烛 / 流萤"],"quotes":["Luma 在中文语境中称星烛，早期译作流萤。"]}'
             )
         if "轻量猜测核验员" in text:
             if "(H2)" in text:
                 return AIMessage(
-                    content='{"verdict":"rejected","conflict_confirmed":true,"rejected_pattern":"Valorant melee knife 同名重炮","summary":"原文明确否认近战刀名与目标角色相同","citation_ids":["C1"],"rewrite_queries":[]}'
+                    content='{"verdict":"rejected","conflict_confirmed":true,"rejected_pattern":"SkyHarbor melee knife 同名流萤","summary":"原文明确否认近战刀名与目标角色相同","citation_ids":["C1"],"rewrite_queries":[]}'
                 )
             return AIMessage(
-                content='{"verdict":"supported","conflict_confirmed":false,"summary":"轻量快查通过，Bucky 早期译名重炮 [C1]","citation_ids":["C1"],"rewrite_queries":[]}'
+                content='{"verdict":"supported","conflict_confirmed":false,"summary":"轻量快查通过，Luma 早期译名流萤 [C1]","citation_ids":["C1"],"rewrite_queries":[]}'
             )
         if any(getattr(m, "type", "") == "tool" for m in messages):
             if "verifier" in text:
                 return AIMessage(
-                    content='{"verdict":"supported","conflict_confirmed":false,"summary":"verifier 核验通过 [C1]","candidates":["星桥纪"],"aliases":{"Bucky":["重炮"]},"citation_ids":["C1"],"rewrite_queries":[]}'
+                    content='{"verdict":"supported","conflict_confirmed":false,"summary":"verifier 核验通过 [C1]","candidates":["星桥纪"],"aliases":{"Luma":["流萤"]},"citation_ids":["C1"],"rewrite_queries":[]}'
                 )
             return AIMessage(
-                content='{"summary":"探索盲区完成","candidates":["雄鹿"],"aliases":{"Bucky":["雄鹿","重炮"]},"citation_ids":["C1"]}'
+                content='{"summary":"探索盲区完成","candidates":["星烛"],"aliases":{"Luma":["星烛","流萤"]},"citation_ids":["C1"]}'
             )
         return AIMessage(
             content="",
-            tool_calls=[{"id": "ws1", "name": "web_search", "args": {"query": "Valorant Bucky 重炮", "objective": "查别名"}}],
+            tool_calls=[{"id": "ws1", "name": "web_search", "args": {"query": "SkyHarbor Luma 流萤", "objective": "查别名"}}],
         )
 
 
@@ -174,8 +174,8 @@ class _FakeFetcher:
     async def fetch(self, url, query=None):
         return Document(
             url=url,
-            title="Valorant 武器条目",
-            content="Bucky 在中文语境中称雄鹿，早期译作重炮。腾讯代理手游星桥纪角色也叫重炮。",
+            title="SkyHarbor 武器条目",
+            content="Luma 在中文语境中称星烛，早期译作流萤。青屿代理手游星桥纪角色也叫流萤。",
             fetcher="fake",
         )
 
@@ -228,12 +228,12 @@ async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path
         data_dir=Path(__file__).resolve().parents[1] / "data",
     )
     searcher = MultiSourceSearcher(
-        [_FakeSearcher([SearchResult(title="Valorant 武器条目", url="https://example.com/bucky", snippet="Bucky 雄鹿 重炮", source="fake")])]
+        [_FakeSearcher([SearchResult(title="SkyHarbor 武器条目", url="https://example.com/luma", snippet="Luma 星烛 流萤", source="fake")])]
     )
 
     summary = await execute_run(
         cfg=cfg,
-        question="这款格斗手游的名字是什么？",
+        question="这款冒险手游的名字是什么？",
         question_id="Q4",
         ground_truth="星桥纪",
         run_id="base_run",
@@ -253,7 +253,7 @@ async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path
     assert summary.hypothesis_checks == 2
     assert summary.subagent_runs == 3
     assert {h["id"]: h["status"] for h in summary.hypotheses} == {"H1": "verified", "H2": "discarded"}
-    assert any("Valorant melee knife" in x.get("pattern", "") for x in summary.rejected_clues)
+    assert any("SkyHarbor melee knife" in x.get("pattern", "") for x in summary.rejected_clues)
 
     ws = RunWorkspace(cfg.runs_dir, "base_run")
     events = load_trace_events(ws.trace_path)
@@ -267,7 +267,7 @@ async def test_2plus1_verifier_hypotheses_avoid_scope_and_live_snapshot(tmp_path
 
     resumed = await execute_run(
         cfg=cfg,
-        question="这款格斗手游的名字是什么？",
+        question="这款冒险手游的名字是什么？",
         question_id="Q4",
         ground_truth="星桥纪",
         run_id="resumed_run",
@@ -298,11 +298,11 @@ async def test_discard_gate_rewrite_and_stale_after_3_attempts(tmp_path: Path):
                 return AIMessage(content='{"relevant":true,"bullets":["Arpad Elo 为国际象棋创建 Elo"],"aliases":[],"quotes":["Arpad Elo created the Elo rating system for chess."]}')
             if "轻量猜测核验员" in text:
                 return AIMessage(
-                    content='{"verdict":"rejected","conflict_confirmed":false,"summary":"某款游戏里没查到","citation_ids":[],"rewrite_queries":["腾讯 格斗手游 角色 重炮","Valorant 译名 重炮"]}'
+                    content='{"verdict":"rejected","conflict_confirmed":false,"summary":"某款游戏里没查到","citation_ids":[],"rewrite_queries":["青屿 冒险手游 角色 流萤","SkyHarbor 译名 流萤"]}'
                 )
             if any(getattr(m, "type", "") == "tool" for m in messages):
                 return AIMessage(
-                    content='{"verdict":"rejected","conflict_confirmed":false,"summary":"某款游戏里没查到","candidates":[],"aliases":{},"citation_ids":[],"rewrite_queries":["腾讯 格斗手游 角色 重炮","Valorant 译名 重炮"]}'
+                    content='{"verdict":"rejected","conflict_confirmed":false,"summary":"某款游戏里没查到","candidates":[],"aliases":{},"citation_ids":[],"rewrite_queries":["青屿 冒险手游 角色 流萤","SkyHarbor 译名 流萤"]}'
                 )
             return AIMessage(content="", tool_calls=[{"id": "w1", "name": "web_search", "args": {"query": "q1"}}])
 
@@ -388,9 +388,9 @@ async def test_partial_commit_splits_deferred_child(tmp_path: Path):
                     content=(
                         '{"verdict":"insufficient","conflict_confirmed":false,'
                         '"confirmed_subclaim":"Arpad Elo 为国际象棋创建 Elo 评分系统",'
-                        '"remaining_subclaim":"Riot Games 英雄联盟使用 Elo 评分系统",'
+                        '"remaining_subclaim":"River Games 英雄联盟使用 Elo 评分系统",'
                         '"summary":"前半句已实证，后半句缺证","citation_ids":["C1"],'
-                        '"rewrite_queries":["Riot League of Legends Elo matchmaking"]}'
+                        '"rewrite_queries":["River League of Legends Elo matchmaking"]}'
                     )
                 )
             if any(getattr(m, "type", "") == "tool" for m in messages):
@@ -398,9 +398,9 @@ async def test_partial_commit_splits_deferred_child(tmp_path: Path):
                     content=(
                         '{"verdict":"insufficient","conflict_confirmed":false,'
                         '"confirmed_subclaim":"Arpad Elo 为国际象棋创建 Elo 评分系统",'
-                        '"remaining_subclaim":"Riot Games 英雄联盟使用 Elo 评分系统",'
+                        '"remaining_subclaim":"River Games 英雄联盟使用 Elo 评分系统",'
                         '"summary":"前半句已实证，后半句缺证","candidates":[],"aliases":{},'
-                        '"citation_ids":["C1"],"rewrite_queries":["Riot League of Legends Elo matchmaking"]}'
+                        '"citation_ids":["C1"],"rewrite_queries":["River League of Legends Elo matchmaking"]}'
                     )
                 )
             return AIMessage(content="", tool_calls=[{"id": "w1", "name": "web_search", "args": {"query": "Arpad Elo"}}])
@@ -420,7 +420,7 @@ async def test_partial_commit_splits_deferred_child(tmp_path: Path):
     cits = CitationRegistry()
     budget = BudgetGuard(cfg.guardrails)
     skills = SkillRegistry(cfg.skills_dir)
-    h = HypothesisItem(id="H1", claim="Arpad Elo 设计 Elo 且被 Riot 用于英雄联盟")
+    h = HypothesisItem(id="H1", claim="Arpad Elo 设计 Elo 且被 River 用于英雄联盟")
 
     updated, _, _, rej, child = await verify_hypothesis_item(
         hypothesis=h, query="Arpad Elo", question="Q", brief=ResearchBrief(hard_constraints=["C"]),
@@ -430,7 +430,7 @@ async def test_partial_commit_splits_deferred_child(tmp_path: Path):
     )
     assert updated.status == "verified" and "Arpad Elo" in updated.claim
     assert rej is None
-    assert child is not None and child["status"] == "deferred" and "Riot Games" in child["claim"]
+    assert child is not None and child["status"] == "deferred" and "River Games" in child["claim"]
 
 
 async def test_mentor_watch_drift_streak_align_gate_and_ledger_revisions(tmp_path: Path):
@@ -484,7 +484,8 @@ async def test_mentor_watch_drift_streak_align_gate_and_ledger_revisions(tmp_pat
 
         async def ainvoke(self, messages):
             self.n += 1
-            seen_lead_prompts.append(str(messages[0].content))
+            # v0.8.12 (PC-1): 动态账本与外侧老师提醒改从末尾临时 HumanMessage 注入，冻结 messages[0] 保 Prefix Cache
+            seen_lead_prompts.append(str(messages[-1].content))
             if self.n == 1:
                 return AIMessage(content='{"core_question":"测试问题","answer_format":"名词","hard_constraints":["条件A"],"hypotheses":[{"id":"H1","claim":"猜想1","mapped_constraint":"条件A"}],"plan_steps":["p"],"done_criteria":["d"]}')
             if self.n in (2, 3):
@@ -593,7 +594,8 @@ async def test_v073_shared_rubric_demote_stale_and_strict_align(tmp_path: Path):
 
         async def ainvoke(self, messages):
             self.n += 1
-            seen_lead_prompts.append(str(messages[0].content))
+            # v0.8.12 (PC-1): 动态账本与外侧老师提醒改从末尾临时 HumanMessage 注入，冻结 messages[0] 保 Prefix Cache
+            seen_lead_prompts.append(str(messages[-1].content))
             if self.n == 1:
                 return AIMessage(
                     content=(

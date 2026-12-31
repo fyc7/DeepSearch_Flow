@@ -30,7 +30,7 @@ def test_research_brief_entities_and_prompt_rules_are_generic():
     )
     assert len(new.entities) == 2 and new.target_ref == "E2 的某个属性"
     assert "target_ref" in BRIEF_PROMPT and "entities" in BRIEF_PROMPT
-    assert "主干桥接" in MENTOR_ALIGN_PROMPT and "尚无已知证据" in MENTOR_ALIGN_PROMPT
+    assert "主干桥接" in MENTOR_ALIGN_PROMPT and "否定/穷尽条件" in MENTOR_ALIGN_PROMPT
     from deepsearch_flow.mentor import MENTOR_WATCH_PROMPT
     assert "A + Δ = B" in MENTOR_ALIGN_PROMPT and "A + Δ = B" in MENTOR_WATCH_PROMPT
 
@@ -43,12 +43,12 @@ async def test_academic_api_fetcher_routes_pubmed_doi_arxiv_and_openalex(monkeyp
     </Article></MedlineCitation><PubmedData><ArticleIdList>
         <ArticleId IdType="pmc">PMC123456</ArticleId>
     </ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>"""
-    fulltext_xml = "<article><body><sec><title>Results</title>" + ("<p>Detailed open access experimental evidence about Protein X.</p>" * 8) + "</sec></body></article>"
+    fulltext_xml = "<article><body><sec><title>Results</title>" + ("<p>Detailed open access experimental evidence about Protein X.</p>" * 240) + "<p>LATE_RESULT</p></sec></body></article>"
     arxiv_xml = """<feed xmlns="http://www.w3.org/2005/Atom"><entry>
         <id>http://arxiv.org/abs/2401.12345v1</id>
         <title>Demo Preprint</title>
         <published>2024-01-20T00:00:00Z</published>
-        <summary>This preprint demonstrates a reproducible retrieval benchmark with open code and quantitative ablation results.</summary>
+        <summary>This preprint demonstrates a reproducible retrieval benchmark with open code and quantitative benchmark results.</summary>
         <author><name>Alice Smith</name></author>
     </entry></feed>"""
 
@@ -104,7 +104,7 @@ async def test_academic_api_fetcher_routes_pubmed_doi_arxiv_and_openalex(monkeyp
             return _Resp(404)
 
     monkeypatch.setattr(httpx, "AsyncClient", _FakeClient)
-    af = AcademicApiFetcher(RetrievalConfig(fetch_max_chars=4000))
+    af = AcademicApiFetcher(RetrievalConfig())
     assert af.matches("https://pubmed.ncbi.nlm.nih.gov/37976211/") is True
     assert af.matches("https://doi.org/10.1000/bio_closed") is True
     assert af.matches("https://arxiv.org/abs/2401.12345") is True
@@ -113,6 +113,7 @@ async def test_academic_api_fetcher_routes_pubmed_doi_arxiv_and_openalex(monkeyp
     # PubMed -> 自动升级拿 Europe PMC OA 全文 XML
     d_pm = await af.fetch("https://pubmed.ncbi.nlm.nih.gov/37976211/")
     assert d_pm.fetcher == "europepmc_oa" and "Detailed open access" in d_pm.content
+    assert len(d_pm.content) > 12000 and "LATE_RESULT" in d_pm.content
 
     # 非 OA DOI -> 官方摘要
     d_bio = await af.fetch("https://doi.org/10.1000/bio_closed")

@@ -57,28 +57,28 @@ async def test_rerank_filters_same_name_noise():
         async def ainvoke(self, messages):
             return AIMessage(
                 content=(
-                    '[{"index": 1, "score": 2, "reason": "激战2职业，同名噪音"},'
-                    ' {"index": 2, "score": 9.5, "reason": "腾讯代理格斗手游星桥纪"},'
+                    '[{"index": 1, "score": 2, "reason": "风港纪职业，同名噪音"},'
+                    ' {"index": 2, "score": 9.5, "reason": "青屿代理冒险手游星桥纪"},'
                     ' {"index": 3, "score": 4.0, "reason": "仅沾边但未涉及核心约束"}]'
                 )
             )
 
     rows = [
-        SearchResult(title="星桥纪 - 激战2 Wiki", url="https://gw2.example/rev", snippet="职业技能", source="wiki"),
-        SearchResult(title="星桥纪 - 腾讯格斗手游", url="https://baike.example/hwz", snippet="角色重炮 43岁教官", source="iqs"),
+        SearchResult(title="星桥纪 - 风港纪 Wiki", url="https://harbor.example/rev", snippet="职业技能", source="wiki"),
+        SearchResult(title="星桥纪 - 青屿冒险手游", url="https://baike.example/bridge", snippet="角色流萤 领航员", source="iqs"),
         SearchResult(title="格斗游戏盘点", url="https://list.example/fg", snippet="泛泛推荐", source="exa"),
     ]
     ranked = await rerank_search_results(
         _FakeRerankLLM(),
-        question="腾讯代理的格斗手游",
-        objective="查格斗手游角色",
+        question="青屿代理的冒险手游",
+        objective="查冒险手游角色",
         query="星桥纪 角色",
         results=rows,
         top_k=3,
     )
-    assert ranked[0].url == "https://baike.example/hwz" and ranked[0].kept is True
+    assert ranked[0].url == "https://baike.example/bridge" and ranked[0].kept is True
     assert ranked[1].url == "https://list.example/fg" and ranked[1].kept is False
-    assert ranked[2].url == "https://gw2.example/rev" and ranked[2].kept is False
+    assert ranked[2].url == "https://harbor.example/rev" and ranked[2].kept is False
 
 
 def test_skill_registry_progressive_load():
@@ -92,8 +92,8 @@ def test_skill_registry_progressive_load():
 
 def test_citations_and_quasi_exact_match():
     reg = CitationRegistry()
-    c1 = reg.add(url="https://example.com/a", title="A", quote="腾讯于2015年全资收购拳头游戏。", source_agent="explorer:1")
-    c2 = reg.add(url="https://example.com/a", title="A", quote="腾讯于2015年全资收购拳头游戏。", source_agent="verifier:1", verified=True)
+    c1 = reg.add(url="https://example.com/a", title="A", quote="青屿于2015年全资收购流云工作室。", source_agent="explorer:1")
+    c2 = reg.add(url="https://example.com/a", title="A", quote="青屿于2015年全资收购流云工作室。", source_agent="verifier:1", verified=True)
     assert c1.id == c2.id == "C1"
     assert reg.all_records()[0].verified is True
     assert reg.has_valid_citations(["C1"]) is True
@@ -102,7 +102,7 @@ def test_citations_and_quasi_exact_match():
     assert quasi_exact_match("星桥纪。", "星桥纪") is True
     assert quasi_exact_match("3", "3.") is True
     assert quasi_exact_match("2,500", "2500") is True
-    assert quasi_exact_match("街霸：对决", "星桥纪") is False
+    assert quasi_exact_match("海风：远航", "星桥纪") is False
 
 
 async def test_free_search_backoff_retry_and_backend_fallback(monkeypatch):
@@ -126,11 +126,11 @@ async def test_free_search_backoff_retry_and_backend_fallback(monkeypatch):
             calls.append(backend)
             if len(calls) == 1:
                 raise RuntimeError("TimeoutException: timed out")
-            return [{"title": "Riot", "href": "https://example.com/r", "body": "2015"}]
+            return [{"title": "River", "href": "https://example.com/r", "body": "2015"}]
 
     monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=_FakeDDGSRetry))
     s = DuckDuckGoSearcher(max_results=3, timeout_s=6.0, backends=("yahoo", "duckduckgo"), retry_backoff_s=0.0)
-    rows, err = await s.search_with_error("Riot Tencent")
+    rows, err = await s.search_with_error("River Tencent")
     assert err is None and len(rows) == 1 and rows[0].source == "ddgs:yahoo"
     assert calls == ["yahoo", "yahoo"]
 
@@ -151,11 +151,11 @@ async def test_free_search_backoff_retry_and_backend_fallback(monkeypatch):
             calls2.append(backend)
             if backend == "yahoo":
                 raise RuntimeError("ConnectError: refused")
-            return [{"title": "Bucky", "href": "https://example.com/b", "body": "shotgun"}]
+            return [{"title": "Luma", "href": "https://example.com/b", "body": "shotgun"}]
 
     monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=_FakeDDGSFallback))
     s2 = DuckDuckGoSearcher(max_results=3, timeout_s=6.0, backends=("yahoo", "duckduckgo"), retry_backoff_s=0.0)
-    rows2, err2 = await s2.search_with_error("Valorant Bucky")
+    rows2, err2 = await s2.search_with_error("SkyHarbor Luma")
     assert err2 is None and rows2[0].source == "ddgs:duckduckgo"
     assert calls2 == ["yahoo", "yahoo", "duckduckgo"]
 
@@ -219,13 +219,13 @@ async def test_tavily_and_exa_searchers_and_builder(monkeypatch):
 
     monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
 
-    t_rows, t_err = await TavilySearcher("tvly-demo", max_results=3).search_with_error("Riot Tencent")
+    t_rows, t_err = await TavilySearcher("tvly-demo", max_results=3).search_with_error("River Tencent")
     assert t_err is None and t_rows[0].source == "tavily" and t_rows[0].snippet == "tv snippet"
     assert captured[0][0] == "https://api.tavily.com/search"
     assert captured[0][1]["Authorization"] == "Bearer tvly-demo"
     assert captured[0][2]["search_depth"] == "basic"
 
-    e_rows, e_err = await ExaSearcher("exa-demo", max_results=3).search_with_error("Arpad Elo")
+    e_rows, e_err = await ExaSearcher("exa-demo", max_results=3).search_with_error("Claude Shannon")
     assert e_err is None and e_rows[0].source == "exa" and e_rows[0].snippet == "hl1 hl2"
     assert captured[1][0] == "https://api.exa.ai/search"
     assert captured[1][1]["x-api-key"] == "exa-demo"
@@ -237,8 +237,8 @@ async def test_tavily_and_exa_searchers_and_builder(monkeypatch):
     monkeypatch.delenv("IQS_API_KEY", raising=False)
     monkeypatch.delenv("BOCHA_API_KEY", raising=False)
     ms = build_multi_searcher(RetrievalConfig(search_sources="serper,iqs,tavily,exa,bocha,duckduckgo"))
-    assert [s.name for s in ms.searchers] == ["tavily", "exa"]
-    assert [s.name for s in ms.fallback_searchers] == ["duckduckgo"]
+    assert [s.name for s in ms.searchers] == ["duckduckgo"]
+    assert [s.name for s in ms.fallback_searchers] == ["tavily", "exa"]
 
 
 async def test_primary_vs_fallback_and_normalized_semantic_eval(tmp_path: Path):
@@ -268,7 +268,7 @@ async def test_primary_vs_fallback_and_normalized_semantic_eval(tmp_path: Path):
     assert fb_called == 1 and len(b_few.results) == 2
 
     # P2: 归一化匹配（书名号/括号注释）+ 轻量语义等效判分
-    assert normalized_answer_match("《Example Book Title》（A. Example 著）", "Example Book Title") is True
+    assert normalized_answer_match("《Neues Bauen heute?》（Walter Gropius 著）", "Neues Bauen Heute?") is True
     assert normalized_answer_match("Max Mustermann（马克斯·穆斯特曼）", "Max Mustermann") is True
     assert normalized_answer_match("水稻（Oryza sativa L.）", "水稻") is True
     assert normalized_answer_match("甲方案", "乙方案") is False
@@ -354,7 +354,7 @@ async def test_rerank_hard_classification_caps_and_snippet_window():
     class _CapCheckLLM:
         async def ainvoke(self, messages):
             nonlocal seen_prompt
-            seen_prompt = str(messages[0].content)
+            seen_prompt = "\n".join(str(m.content) for m in messages)
             # 故意虚高打分：验证代码层按 page_type / coverage 强制封顶
             return AIMessage(
                 content=(
@@ -391,7 +391,7 @@ async def test_dead_urls_skips_known_irrelevant_before_rerank(tmp_path: Path):
     class _CountingFlash:
         async def ainvoke(self, messages):
             nonlocal rerank_calls
-            txt = str(messages[0].content)
+            txt = "\n".join(str(m.content) for m in messages)
             if "重排过滤器" in txt:
                 rerank_calls += 1
                 return AIMessage(content='[{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "ok"}]')
@@ -441,7 +441,7 @@ async def test_dead_urls_skips_known_irrelevant_before_rerank(tmp_path: Path):
     assert rerank_calls == 2
 
 
-async def test_v0710_fetch_ok_event_provenance_and_pdf_rank_before_truncate(tmp_path: Path, monkeypatch):
+async def test_v0710_fetch_ok_event_provenance_and_full_pdf_selection(tmp_path: Path, monkeypatch):
     import json
     import sys
     import types
@@ -483,7 +483,7 @@ async def test_v0710_fetch_ok_event_provenance_and_pdf_rank_before_truncate(tmp_
 
     class _FakeFlash:
         async def ainvoke(self, messages):
-            txt = str(messages[0].content)
+            txt = "\n".join(str(m.content) for m in messages)
             seen_compress_prompts.append(txt)
             if "重排过滤器" in txt:
                 return AIMessage(content='[{"index": 1, "page_type": "article", "coverage": "both", "score": 8, "reason": "ok"}]')
@@ -524,7 +524,7 @@ async def test_v0710_fetch_ok_event_provenance_and_pdf_rank_before_truncate(tmp_
     parsed_out = json.loads(out_json)
     assert parsed_out["evidence"][0]["quality"] == "ok" and parsed_out["evidence"][0]["fetcher"] == "simple"
 
-    # 4) PDF 解析：先选（超过 8 页）-> 再按 query 排序选块 -> 最后截断
+    # 4) PDF 解析：完整保留 60 页之后的内容，再按 query 选段。
     class _FakePage:
         def __init__(self, text):
             self._text = text
@@ -535,15 +535,18 @@ async def test_v0710_fetch_ok_event_provenance_and_pdf_rank_before_truncate(tmp_
     class _FakePdfReader:
         def __init__(self, _buf):
             self.metadata = types.SimpleNamespace(title="Demo Report")
-            self.pages = [_FakePage(f"Filler paragraph {i} " * 30) for i in range(11)]
-            self.pages.append(_FakePage("Target needle_keyword appears here on page twelve with key evidence."))
+            self.pages = [_FakePage(f"Filler paragraph {i} " * 30) for i in range(60)]
+            self.pages.append(_FakePage("Target needle_keyword appears on the last page with key evidence."))
 
     monkeypatch.setitem(sys.modules, "pypdf", types.SimpleNamespace(PdfReader=_FakePdfReader))
-    sf = SimpleFetcher(RetrievalConfig(fetch_max_chars=500, fetch_query_topk=2, fetch_query_chunk_size=300, fetch_query_chunk_overlap=50))
+    sf = SimpleFetcher(RetrievalConfig(fetch_query_topk=2, fetch_query_chunk_size=300, fetch_query_chunk_overlap=50))
+    full = sf._parse_pdf("https://pdf.example/doc.pdf", b"%PDF-fake")
+    assert len(full.content) > 12000 and "[第1页]" in full.content and "[第61页]" in full.content
+    assert full.content.endswith("key evidence.")
     pdf_doc = sf._parse_pdf("https://pdf.example/doc.pdf", b"%PDF-fake", query="needle_keyword evidence")
     assert pdf_doc.title == "Demo Report" and pdf_doc.fetcher == "simple_pdf"
-    assert "needle_keyword" in pdf_doc.content and "[第12页]" in pdf_doc.content
-    assert len(pdf_doc.content) <= 520
+    assert "needle_keyword" in pdf_doc.content and "[第61页]" in pdf_doc.content
+    assert len(pdf_doc.content) <= 2 * 300 + 1
 
 
 async def test_v0712_full_snippet_preserved_and_chunk_rerank_compress(tmp_path: Path):
@@ -564,7 +567,7 @@ async def test_v0712_full_snippet_preserved_and_chunk_rerank_compress(tmp_path: 
 
     class _FakeFlash:
         async def ainvoke(self, messages):
-            txt = str(messages[0].content)
+            txt = "\n".join(str(m.content) for m in messages)
             if "重排过滤器" in txt:
                 return AIMessage(content='[{"index": 1, "page_type": "paper", "coverage": "both", "score": 8, "reason": "ok"}]')
             if "超长文档分块重排器" in txt:
@@ -586,7 +589,7 @@ async def test_v0712_full_snippet_preserved_and_chunk_rerank_compress(tmp_path: 
         flash_model=ModelSpec(model="m", api_key="k", base_url="http://x"),
         runs_dir=tmp_path / "runs",
     )
-    assert cfg.retrieval.compress_max_doc_chars == 6000
+    assert cfg.retrieval.compress_max_doc_chars == 8000
     ws = RunWorkspace(cfg.runs_dir, "snip_keep_test")
     em = TraceEmitter(ws.trace_path, "snip_keep_test")
     await execute_search_pipeline(
@@ -601,12 +604,12 @@ async def test_v0712_full_snippet_preserved_and_chunk_rerank_compress(tmp_path: 
     assert len(rr_evt["data"]["ranked"][0]["snippet"]) <= 550
     assert len(compress_seen) == 1 and "TARGET_LATE_TOKEN=4400" in compress_seen[0]
 
-    # 2) 超 6000 字长文档触发「分块 → Flash 块重排 → 选 Top-K → 按原序压缩」
+    # 2) 超 8000 字长文档触发「分块 → Flash 块重排 → 选 Top-K → 按原序压缩」
     call_log: list[str] = []
 
     class _ChunkFlash:
         async def ainvoke(self, messages):
-            txt = str(messages[0].content)
+            txt = "\n".join(str(m.content) for m in messages)
             if "超长文档分块重排器" in txt:
                 call_log.append("chunk_rerank")
                 for line in txt.splitlines():
@@ -619,14 +622,14 @@ async def test_v0712_full_snippet_preserved_and_chunk_rerank_compress(tmp_path: 
             assert txt.index("HEAD_INTRO_MARKER") < txt.index("LATE_RESULT_MARKER")
             return AIMessage(content='{"relevant": true, "bullets": ["late"], "aliases": [], "quotes": ["LATE_RESULT_MARKER"]}')
 
-    huge_doc = "HEAD_INTRO_MARKER " + ("Setup filler text. " * 320) + " LATE_RESULT_MARKER key finding " + ("Closing text. " * 120)
-    assert len(huge_doc) > 6000
+    huge_doc = "HEAD_INTRO_MARKER " + ("Setup filler text. " * 440) + " LATE_RESULT_MARKER key finding " + ("Closing text. " * 120)
+    assert len(huge_doc) > 8000
     ev = await compress_document(
         _ChunkFlash(),
         question="Q",
         objective="obj",
         doc=Document(url="https://long.example/p", title="Long", content=huge_doc, fetcher="simple", quality="ok"),
-        max_doc_chars=6000,
+        max_doc_chars=8000,
     )
     assert ev.relevant is True and call_log == ["chunk_rerank", "compress"]
 
@@ -635,7 +638,7 @@ async def test_v0712_full_snippet_preserved_and_chunk_rerank_compress(tmp_path: 
 
     class _BrokenRerankFlash:
         async def ainvoke(self, messages):
-            txt = str(messages[0].content)
+            txt = "\n".join(str(m.content) for m in messages)
             if "超长文档分块重排器" in txt:
                 return AIMessage(content="not json")
             seen_fb.append(txt)
@@ -647,6 +650,6 @@ async def test_v0712_full_snippet_preserved_and_chunk_rerank_compress(tmp_path: 
         question="Q",
         objective="obj",
         doc=Document(url="https://long.example/fb", title="FB", content=ht_doc, fetcher="simple", quality="ok"),
-        max_doc_chars=6000,
+        max_doc_chars=8000,
     )
     assert seen_fb and "HEAD_MARKER" in seen_fb[0] and "TAIL_MARKER" in seen_fb[0]

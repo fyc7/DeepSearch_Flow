@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """统一运行与批处理控制器（供 CLI 与 FastAPI Trace 工作台共用）：
-- 单题运行 / 全量 11 题验收 / 按次数反复重跑 / 从任意旧运行断点续跑（不覆盖原存档）/ 停止整批
+- 单题运行 / 题集验收 / 按次数反复重跑 / 从任意旧运行断点续跑（不覆盖原存档）/ 停止整批
 """
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ import re
 import subprocess
 import threading
 import time
+import tomllib
+from functools import lru_cache
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -90,8 +92,13 @@ def load_version_timeline(*, force_refresh: bool = False) -> list[tuple[datetime
     return list(timeline)
 
 
+@lru_cache(maxsize=1)
 def resolve_app_version() -> str:
-    """获取当前运行所属的最新版本号（Git 标签优先）。"""
+    """当前源码版本以项目元数据为准，历史运行仍按标签时间推断。"""
+    project = PROJECT_ROOT / "pyproject.toml"
+    if project.is_file():
+        version = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["version"]
+        return f"v{version}"
     load_version_timeline()
     return str(_VER_CACHE.get("latest") or "dev")
 
@@ -180,7 +187,10 @@ def _load_release_notes(*, force_refresh: bool = False) -> dict[str, dict[str, A
     if not force_refresh and _NOTES_CACHE["ts"] and (now - _NOTES_CACHE["ts"] < 10.0):
         return dict(_NOTES_CACHE["notes"])
     cl_notes = _parse_md_release_notes(PROJECT_ROOT / "CHANGELOG.md")
-    il_notes = _parse_md_release_notes(PROJECT_ROOT / "改进日志.md")
+    il_path = PROJECT_ROOT / "docs" / "archive" / "改进日志.md"
+    if not il_path.is_file():
+        il_path = PROJECT_ROOT / "改进日志.md"
+    il_notes = _parse_md_release_notes(il_path)
     merged: dict[str, dict[str, Any]] = {}
     for ver in set(cl_notes.keys()) | set(il_notes.keys()):
         il = il_notes.get(ver)
@@ -460,8 +470,8 @@ async def execute_run(
             "question": question,
             "parent_run_id": parent_run_id,
             "resumed_from_step": resume_checkpoint_step,
-            "lead_model": cfg.lead_model.model,
-            "flash_model": cfg.flash_model.model,
+            "lead_model": cfg.lead_model.active_model,
+            "flash_model": cfg.flash_model.active_model,
             "app_version": summary.app_version,
             "dataset": str(extra_dict.get("dataset") or ""),
             "max_total_tool_calls": guardrails_eff.max_total_tool_calls,
@@ -512,15 +522,18 @@ async def execute_run(
         )
 
     try:
-        lead_model = lead_llm or build_chat_llm(cfg.lead_model)
-        flash_model = flash_llm or build_chat_llm(cfg.flash_model)
+        lead_model = lead_llm or build_chat_llm(cfg.lead_model, emitter=emitter)
+        flash_model = flash_llm or build_chat_llm(cfg.flash_model, emitter=emitter)
         mentor_model = mentor_llm or (
             lead_model
             if (cfg.mentor_model is None or cfg.mentor_model == cfg.lead_model)
-            else build_chat_llm(cfg.mentor_model)
+            else build_chat_llm(cfg.mentor_model, emitter=emitter)
         )
         multi_searcher = searcher or build_multi_searcher(cfg.retrieval)
         doc_fetcher = fetcher or build_fetcher(cfg.retrieval)
+        open_sess = getattr(doc_fetcher, "open_session", None)
+        if callable(open_sess):
+            await open_sess()
         skills = SkillRegistry(cfg.skills_dir)
 
         graph, metrics = build_flow_runtime(
@@ -593,6 +606,13 @@ async def execute_run(
         summary.status = "failed"
         summary.error = f"{type(exc).__name__}: {exc}"
         summary.failure_category = "runtime_error"
+    finally:
+        close_sess = getattr(locals().get("doc_fetcher"), "close_session", None)
+        if callable(close_sess):
+            try:
+                await close_sess()
+            except Exception:
+                pass
 
     summary.elapsed_ms = int((time.perf_counter() - t0) * 1000)
     summary.finished_at = utc_now_iso()
@@ -610,7 +630,7 @@ async def execute_run(
 
 
 class BatchManager:
-    """后台任务调度器：保证不重叠提交、支持按次数重跑 / 11 题批跑 / 断点续跑 / 一键停止。"""
+    """后台任务调度器：保证不重叠提交、支持按次数重跑 / 题集批跑 / 断点续跑 / 一键停止。"""
 
     def __init__(self, cfg: FlowConfig):
         self.cfg = cfg
@@ -649,37 +669,50 @@ class BatchManager:
                 continue
         return rows
 
-    def start_jobs(self, jobs: list[dict[str, Any]], label: str = "") -> dict[str, Any]:
+    def start_jobs(self, jobs: list[dict[str, Any]], label: str = "", concurrency: int = 1) -> dict[str, Any]:
         if self.is_running():
             raise RuntimeError("当前已有批次正在运行，请先停止或等待结束。")
+        conc = max(1, min(4, int(concurrency or 1)))
         self.cancel_event = asyncio.Event()
-        self.batch_info = {"running": True, "done": 0, "total": len(jobs), "label": label, "run_ids": []}
+        self.batch_info = {"running": True, "done": 0, "total": len(jobs), "label": label, "concurrency": conc, "run_ids": []}
+
+        async def _run_one(job: dict[str, Any]) -> None:
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                return
+            def _hook(em: TraceEmitter) -> None:
+                self.active_run_id = em.run_id
+                self.active_emitter = em
+
+            summary = await execute_run(
+                cfg=self.cfg,
+                question=job["question"],
+                question_id=job.get("question_id", ""),
+                ground_truth=job.get("ground_truth", ""),
+                parent_run_id=job.get("parent_run_id", ""),
+                resume_checkpoint_step=job.get("resume_checkpoint_step", ""),
+                max_total_steps=job.get("max_total_steps"),
+                max_total_tool_calls=job.get("max_total_tool_calls"),
+                max_total_seconds=job.get("max_total_seconds"),
+                cancel_event=self.cancel_event,
+                on_emitter=_hook,
+                extra=job.get("extra"),
+            )
+            self.batch_info["done"] += 1
+            self.batch_info["run_ids"].append(summary.run_id)
 
         async def _worker() -> None:
             try:
-                for job in jobs:
-                    if self.cancel_event is not None and self.cancel_event.is_set():
-                        break
-                    def _hook(em: TraceEmitter) -> None:
-                        self.active_run_id = em.run_id
-                        self.active_emitter = em
-
-                    summary = await execute_run(
-                        cfg=self.cfg,
-                        question=job["question"],
-                        question_id=job.get("question_id", ""),
-                        ground_truth=job.get("ground_truth", ""),
-                        parent_run_id=job.get("parent_run_id", ""),
-                        resume_checkpoint_step=job.get("resume_checkpoint_step", ""),
-                        max_total_steps=job.get("max_total_steps"),
-                        max_total_tool_calls=job.get("max_total_tool_calls"),
-                        max_total_seconds=job.get("max_total_seconds"),
-                        cancel_event=self.cancel_event,
-                        on_emitter=_hook,
-                        extra=job.get("extra"),
-                    )
-                    self.batch_info["done"] += 1
-                    self.batch_info["run_ids"].append(summary.run_id)
+                if conc <= 1:
+                    for job in jobs:
+                        if self.cancel_event is not None and self.cancel_event.is_set():
+                            break
+                        await _run_one(job)
+                else:
+                    sem = asyncio.Semaphore(conc)
+                    async def _guarded(job: dict[str, Any]) -> None:
+                        async with sem:
+                            await _run_one(job)
+                    await asyncio.gather(*(_guarded(j) for j in jobs))
             finally:
                 self.batch_info["running"] = False
 
@@ -688,4 +721,10 @@ class BatchManager:
 
 
 def load_questions(cfg: FlowConfig) -> list[dict[str, str]]:
-    return load_validation_set(cfg.data_dir / "validation.jsonl")
+    val_path = cfg.data_dir / "validation.jsonl"
+    if val_path.is_file():
+        return load_validation_set(val_path)
+    blind_path = cfg.data_dir / "blind_10_20261227.jsonl"
+    if blind_path.is_file():
+        return load_validation_set(blind_path)
+    return []

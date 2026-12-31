@@ -1,0 +1,6 @@
+category,comparison,metric_name,before_value,after_value,delta,notes
+kv_prefix_cache,旧基线20次 vs 后续多配置160次,API输入前缀缓存命中率(Σcache_read/Σinput),16.73% (897914/5368152),32.07% (11247998/35075773),+15.34pp (近2x),不同批次的历史描述，不能识别单一改动的效果
+kv_prefix_cache,160次完整运行官方同价期闲时折算(无缓存 vs 动静分离有缓存),估算模型解题费用(人民币),¥52.48,¥41.46,-¥11.02 (-21.0%),按历史记录的闲时0.02/1.0/4.0元每百万tok同价期核计
+async_concurrency,8页并发抓取压测(逐次新建SSLContext vs 全局单例SSLContext+to_thread),asyncio事件循环最大阻塞耗时,14101ms,153ms,-98.9%,代表题Q4由604s超时熔断变为147.2s正常收口
+gate_alignment,GAIA-5同配置A/B(严格字符串匹配 vs 强类型表头+精确ID兼容),交卷门禁格式假打回次数,10次,0次,-100%,消除早期16题追踪中36/37次因格式微差造成的误拦截
+runtime_slim,G1+G5同配置A/B(零改Prompt底层url_cache+空壳直拒),两题总耗时 / 空壳页白送压缩次数,501.2s / 15次,415.7s / 0次,-17.1% / -100%,仅覆盖两题

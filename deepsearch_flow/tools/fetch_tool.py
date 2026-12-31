@@ -2,17 +2,20 @@
 """抓取工具（迁移自 DeepSearch_Agent 并补充 fetcher/quality 元信息）：
 - 智能中文编码识别（HTTP/meta/utf-8/gb18030）
 - 质检回退：Simple -> Jina(direct) -> Jina(browser)
-- PDF 提取 + 按 query 切块选段
+- 默认返回清洗后的完整正文，显式传入 query 时返回本次选段
 """
 from __future__ import annotations
 
+from .. import observations as obs
+
 import asyncio
+import heapq
 import io
 import os
 import re
 import ssl
 import threading
-from typing import Optional
+from typing import Iterator, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -61,9 +64,9 @@ ANTIBOT_MARKERS = (
 
 
 def _clean_text(text: str) -> str:
-    text = re.sub(r"\s+\n", "\n", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    text = re.sub(r"[ \t]{2,}", " ", text)
+    text = re.sub(r"(?<=\S)[ \t]{2,}", " ", text)
     return text.strip()
 
 
@@ -121,46 +124,56 @@ def _is_low_quality(content: str, min_chars: int = 80) -> tuple[bool, str]:
     return False, "ok"
 
 
-def _chunk_text(text: str, chunk_size: int = 800, overlap: int = 120) -> list[str]:
-    if not text:
-        return []
+def _chunk_text(text: str, chunk_size: int = 800, overlap: int = 120) -> Iterator[str]:
     chunk_size = max(200, chunk_size)
     overlap = max(0, min(overlap, chunk_size // 2))
     step = chunk_size - overlap
-    chunks: list[str] = []
     for i in range(0, len(text), step):
-        chunks.append(text[i : i + chunk_size])
+        yield text[i : i + chunk_size]
         if i + chunk_size >= len(text):
             break
-    return chunks
 
 
 def _extract_query_passages(
     text: str,
     query: Optional[str],
-    top_k: int = 4,
+    top_k: int = RetrievalConfig.fetch_query_topk,
     chunk_size: int = 800,
     overlap: int = 120,
 ) -> str:
     if not query or not query.strip() or not text:
         return text
-    chunks = _chunk_text(text, chunk_size=chunk_size, overlap=overlap)
-    if len(chunks) <= top_k:
-        return text
     raw_terms = [t.strip().lower() for t in re.split(r"[\s,;，。！？:：()\[\]{}\"'`]+", query) if len(t.strip()) >= 2]
     terms = list(dict.fromkeys(raw_terms))
     if not terms:
         return text
-    scored = []
-    for idx, ch in enumerate(chunks):
+    # 全文逐块打分，只额外保留 Top-K。分数相同时优先靠前的块。
+    top_k = max(1, top_k)
+    best: list[tuple[int, int, str]] = []
+    count = 0
+    for count, ch in enumerate(_chunk_text(text, chunk_size, overlap), start=1):
         low = ch.lower()
         score = sum(1 for t in terms if t in low)
-        scored.append((score, idx, ch))
-    scored.sort(key=lambda x: (x[0], -x[1]), reverse=True)
-    picked = [c for s, _, c in scored[: max(1, top_k)] if s > 0]
-    if not picked:
+        if score > 0:
+            heapq.heappush(best, (score, -count, ch))
+            if len(best) > top_k:
+                heapq.heappop(best)
+    if count <= top_k or not best:
         return text
+    picked = [ch for _, _, ch in sorted(best, reverse=True)]
     return _clean_text("\n\n".join(picked))
+
+
+def select_passages(doc: Document, query: Optional[str], cfg: RetrievalConfig) -> Document:
+    """为当前任务选段，保留 URL 缓存中的全文。学术接口和保底摘要直接进入压缩层。"""
+    if not query or doc.quality == "snippet_only":
+        return doc
+    if doc.fetcher not in {"simple", "simple_pdf"} and not doc.fetcher.startswith("jina_"):
+        return doc
+    selected = _extract_query_passages(
+        doc.content, query, cfg.fetch_query_topk, cfg.fetch_query_chunk_size, cfg.fetch_query_chunk_overlap,
+    )
+    return doc if selected == doc.content else doc.model_copy(update={"content": selected})
 
 
 def _headers(url: str) -> dict[str, str]:
@@ -175,12 +188,36 @@ class SimpleFetcher:
     def __init__(self, cfg: RetrievalConfig):
         self.cfg = cfg
         self.name = "simple"
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def open_session(self) -> None:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                follow_redirects=True,
+                http2=True,
+                verify=get_cached_ssl_context(),
+                limits=httpx.Limits(max_connections=20, max_keepalive_connections=12),
+            )
+
+    async def close_session(self) -> None:
+        if self._client is not None:
+            client = self._client
+            self._client = None
+            await client.aclose()
 
     async def fetch(self, url: str, query: Optional[str] = None) -> Document:
+        obs.record("fetch_request", name="direct")
         parsed = urlparse((url or "").strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError(f"invalid_url_scheme: {url[:60]}")
         timeout = httpx.Timeout(connect=min(10.0, self.cfg.fetch_timeout_s), read=self.cfg.fetch_timeout_s, write=self.cfg.fetch_timeout_s, pool=self.cfg.fetch_timeout_s)
+        if self._client is not None:
+            resp = await self._client.get(url, headers=_headers(url), timeout=timeout)
+            resp.raise_for_status()
+            ct = (resp.headers.get("content-type") or "").lower()
+            if "pdf" in ct or url.lower().endswith(".pdf"):
+                return await asyncio.to_thread(self._parse_pdf, url, resp.content, query)
+            return await asyncio.to_thread(self._parse_html, url, resp, query)
         async with httpx.AsyncClient(
             timeout=timeout,
             follow_redirects=True,
@@ -194,52 +231,47 @@ class SimpleFetcher:
                 return await asyncio.to_thread(self._parse_pdf, url, resp.content, query)
         return await asyncio.to_thread(self._parse_html, url, resp, query)
 
-    def _parse_html(self, url: str, resp: httpx.Response, query: Optional[str]) -> Document:
+    def _parse_html(self, url: str, resp: httpx.Response, query: Optional[str] = None) -> Document:
         html = _decode_html_bytes(resp)
         soup = BeautifulSoup(html, "html.parser")
         for tag in soup(["script", "style", "noscript"]):
             tag.decompose()
         title = soup.title.string.strip() if soup.title and soup.title.string else ""
         text = _clean_text(soup.get_text("\n"))
-        if len(text) > self.cfg.fetch_max_chars:
-            text = text[: self.cfg.fetch_max_chars] + "\n\n[内容截断]"
-        text = _extract_query_passages(
-            text,
-            query,
-            top_k=self.cfg.fetch_query_topk,
-            chunk_size=self.cfg.fetch_query_chunk_size,
-            overlap=self.cfg.fetch_query_chunk_overlap,
-        )
-        return Document(url=url, title=title, content=text, fetcher=self.name)
+        doc = Document(url=url, title=title, content=text, fetcher=self.name)
+        return select_passages(doc, query, self.cfg)
 
     def _parse_pdf(self, url: str, data: bytes, query: Optional[str] = None) -> Document:
         from pypdf import PdfReader
 
         reader = PdfReader(io.BytesIO(data))
-        max_pages = min(60, len(reader.pages))
         pages: list[str] = []
-        for i in range(max_pages):
-            txt = (reader.pages[i].extract_text() or "").strip()
+        raw_pages: list[tuple[int, str]] = []
+        for i, page in enumerate(reader.pages, start=1):
+            txt = (page.extract_text() or "").strip()
             if txt:
-                pages.append(f"[第{i + 1}页]\n{txt}")
-        # 先提取全段 -> 再按 query 排序选块 -> 最后按 fetch_max_chars 截取
+                pages.append(f"[第{i}页]\n{txt}")
+                raw_pages.append((i, txt))
         content = _clean_text("\n\n".join(pages))
-        content = _extract_query_passages(
-            content,
-            query,
-            top_k=self.cfg.fetch_query_topk,
-            chunk_size=self.cfg.fetch_query_chunk_size,
-            overlap=self.cfg.fetch_query_chunk_overlap,
-        )
-        if len(content) > self.cfg.fetch_max_chars:
-            content = content[: self.cfg.fetch_max_chars] + "\n\n[内容截断]"
         meta_title = ""
         try:
             if reader.metadata and getattr(reader.metadata, "title", None):
                 meta_title = str(reader.metadata.title).strip()
         except Exception:
             meta_title = ""
-        return Document(url=url, title=meta_title or "PDF Document", content=content, fetcher="simple_pdf")
+        doc = Document(url=url, title=meta_title or "PDF Document", content=content, fetcher="simple_pdf")
+        out = select_passages(doc, query, self.cfg)
+        phrases = list(dict.fromkeys(p.strip() for p in re.findall(r'"([^"]{2,})"', query or "") if p.strip()))
+        if phrases and raw_pages:
+            stats = []
+            for ph in phrases[:3]:
+                low = ph.lower()
+                hits = [pg_no for pg_no, txt in raw_pages if low in txt.lower()]
+                page_list = ", ".join(str(x) for x in hits[:30]) + (" ..." if len(hits) > 30 else "")
+                stats.append(f'精确匹配 "{ph}": 共 {len(hits)} 页' + (f"（页码: {page_list}）" if hits else ""))
+            header = f"[PDF全文页级统计] 可提取文本页: {len(raw_pages)}/{len(reader.pages)} | " + " | ".join(stats)
+            out = out.model_copy(update={"content": header + "\n" + out.content})
+        return out
 
 
 class JinaReaderFetcher:
@@ -250,8 +282,24 @@ class JinaReaderFetcher:
         cleaned = (cfg.jina_base_url or "https://r.jina.ai/").strip()
         cleaned = re.sub(r"/https?:/+$", "/", cleaned, flags=re.IGNORECASE)
         self.base_url = cleaned.rstrip("/") + "/"
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def open_session(self) -> None:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                follow_redirects=True,
+                verify=get_cached_ssl_context(),
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=6),
+            )
+
+    async def close_session(self) -> None:
+        if self._client is not None:
+            client = self._client
+            self._client = None
+            await client.aclose()
 
     async def fetch(self, url: str, query: Optional[str] = None) -> Document:
+        obs.record("fetch_request", name="jina")
         target = (url or "").strip()
         parsed = urlparse(target)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -261,34 +309,45 @@ class JinaReaderFetcher:
             "X-Engine": self.engine,
             "X-Return-Format": "text",
             "X-Timeout": str(int(self.cfg.fetch_timeout_s)),
-            "X-Token-Budget": str(int(os.getenv("JINA_TOKEN_BUDGET", "50000"))),
         }
+        if budget := os.getenv("JINA_TOKEN_BUDGET", "").strip():
+            headers["X-Token-Budget"] = str(int(budget))
         if self.cfg.jina_api_key:
             headers["Authorization"] = f"Bearer {self.cfg.jina_api_key}"
-        async with httpx.AsyncClient(
-            timeout=max(self.cfg.fetch_timeout_s, 20.0),
-            follow_redirects=True,
-            verify=get_cached_ssl_context(),
-        ) as client:
-            resp = await client.get(f"{self.base_url}{target}", headers=headers)
+        timeout = max(self.cfg.fetch_timeout_s, 20.0)
+        if self._client is not None:
+            resp = await self._client.get(f"{self.base_url}{target}", headers=headers, timeout=timeout)
             resp.raise_for_status()
             text = _clean_text(resp.text)
-        if len(text) > self.cfg.fetch_max_chars:
-            text = text[: self.cfg.fetch_max_chars] + "\n\n[内容截断]"
-        text = _extract_query_passages(
-            text,
-            query,
-            top_k=self.cfg.fetch_query_topk,
-            chunk_size=self.cfg.fetch_query_chunk_size,
-            overlap=self.cfg.fetch_query_chunk_overlap,
-        )
-        return Document(url=url, title=f"JinaReader: {url}", content=text, fetcher=self.name)
+        else:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=True,
+                verify=get_cached_ssl_context(),
+            ) as client:
+                resp = await client.get(f"{self.base_url}{target}", headers=headers)
+                resp.raise_for_status()
+                text = _clean_text(resp.text)
+        doc = Document(url=url, title=f"JinaReader: {url}", content=text, fetcher=self.name)
+        return select_passages(doc, query, self.cfg)
 
 
 class HybridFetcher:
     def __init__(self, fetchers: list[object], min_chars: int = 80):
         self.fetchers = fetchers
         self.min_chars = min_chars
+
+    async def open_session(self) -> None:
+        for f in self.fetchers:
+            opener = getattr(f, "open_session", None)
+            if callable(opener):
+                await opener()
+
+    async def close_session(self) -> None:
+        for f in self.fetchers:
+            closer = getattr(f, "close_session", None)
+            if callable(closer):
+                await closer()
 
     async def fetch(self, url: str, query: Optional[str] = None) -> Document:
         errs: list[str] = []

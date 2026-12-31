@@ -40,6 +40,16 @@ def aggregate_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     rc_primary = (sum(rc_llm_vals) / len(rc_llm_vals)) if rc_llm_vals else rc_str_mean
     exact_cost_all = all(r["cost"]["exact"] for r in rows)
+    kv_rows = [
+        r for r in rows
+        if r.get("cache_read_tokens") is not None and int(r.get("input_tokens") or 0) > 0
+    ]
+    kv_rates = [
+        max(0, min(int(r["cache_read_tokens"]), int(r["input_tokens"]))) / int(r["input_tokens"])
+        for r in kv_rows
+    ]
+    kv_tot_hit = sum(max(0, min(int(r["cache_read_tokens"]), int(r["input_tokens"]))) for r in kv_rows)
+    kv_tot_in = sum(int(r["input_tokens"]) for r in kv_rows)
     return {
         "count": n,
         "em_mean": round(sum(em_vals) / len(em_vals), 4) if em_vals else None,
@@ -66,6 +76,10 @@ def aggregate_rows(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "avg_latency_s": round(sum(r["elapsed_s"] for r in rows) / n, 2),
         "total_latency_s": round(sum(r["elapsed_s"] for r in rows), 2),
         "avg_tokens": round(sum(r["total_tokens"] for r in rows) / n, 1),
+        "kv_cache_count": len(kv_rows),
+        "kv_cache_macro": round(sum(kv_rates) / len(kv_rates), 4) if kv_rates else None,
+        "kv_cache_micro": round(kv_tot_hit / kv_tot_in, 4) if kv_tot_in else None,
+        "avg_cache_read_tokens": round(kv_tot_hit / len(kv_rows), 1) if kv_rows else None,
         "cost_exact_all": exact_cost_all,
         "avg_cost_low_rmb": round(sum(r["cost"]["rmb_low"] for r in rows) / n, 4),
         "avg_cost_high_rmb": round(sum(r["cost"]["rmb_high"] for r in rows) / n, 4),
@@ -132,9 +146,14 @@ def format_markdown_summary(agg: dict[str, Any], *, label: str) -> str:
             f"| 2. 检索 | **F1**（数据集汇总） | **{f3(agg['f1_dataset'])}** |",
             f"| 3. 忠实度 | **Faithfulness**（宏均 / 微均） | **{f3(agg['faith_macro'])}**（`{agg['faith_sup']}/{agg['faith_tot']} = {f3(agg['faith_micro'])}`） |",
             f"| 4. 轨迹 | **Correct Stopping**（答对即停 / 耗尽 / 过冲） | `{pct(agg['completed_em_rate'])}` / `{pct(agg['budget_exhausted_rate'])}` / `{pct(agg['overshoot_rate'])}` |",
-            f"| 4. 轨迹 | **Utility & Compactness**（轮 / 工具 / 子代理 / 子Tok% / 缓存） | `{agg['avg_steps']}` / `{agg['avg_tools']}` / `{agg['avg_subagents']}` / `{pct(agg['avg_sub_tok_pct'])}` / `{agg['avg_cache_hits']}` |",
+            f"| 4. 轨迹 | **Utility & Compactness**（轮 / 工具 / 子代理 / 子Tok% / url_cache） | `{agg['avg_steps']}` / `{agg['avg_tools']}` / `{agg['avg_subagents']}` / `{pct(agg['avg_sub_tok_pct'])}` / `{agg['avg_cache_hits']}` |",
             f"| 5. 效率 | **延迟**（均 / 总） | **{agg['avg_latency_s']:.1f}s**（总 `{agg['total_latency_s']:.1f}s`） |",
             f"| 5. 效率 | **成本**（均 Token / 均单价） | `{agg['avg_tokens']:,.0f}` / **{cost_txt}** |",
+            (
+                f"| 5. 效率 | **KV Cache**（宏均 / 微均 / 均命中 Token） | **{pct(agg['kv_cache_macro'])}**（微均 `{pct(agg['kv_cache_micro'])}` / 均 `{agg['avg_cache_read_tokens']:,.0f}` tok, `n={agg['kv_cache_count']}`） |"
+                if agg.get("kv_cache_macro") is not None
+                else "| 5. 效率 | **KV Cache**（宏均 / 微均 / 均命中 Token） | `N/A`（缺 `cache_read_tokens`） |"
+            ),
         ]
     )
 

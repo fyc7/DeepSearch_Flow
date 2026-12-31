@@ -233,7 +233,7 @@ function runDatasetKey(r) {
 }
 
 function datasetDisplayName(ds) {
-  if (ds === "validation") return "验证集 · Q1–Q11";
+  if (ds === "validation") return "默认题集";
   if (/^gaia/i.test(ds)) return `GAIA 验证集 · ${ds}`;
   return `盲测抽样 · ${ds}`;
 }
@@ -1311,7 +1311,7 @@ function renderRunEndMetricsInspector(el, sel, detail) {
     : statusBadge(m.status);
 
   const costTxt = cost.exact
-    ? `¥${Number(cost.rmb || 0).toFixed(3)}（闲时实测 · 缓存 ${pctTxt(cost.cache_hit_rate)}）`
+    ? `¥${Number(cost.rmb || 0).toFixed(3)}（闲时估算 · 缓存 ${pctTxt(cost.cache_hit_rate)}）`
     : `¥${Number(cost.rmb_low || 0).toFixed(3)}~${Number(cost.rmb_high || 0).toFixed(3)}（闲时估算）`;
 
   const rcReqs = (rd && Array.isArray(rd.requirements) ? rd.requirements : []);
@@ -1409,9 +1409,9 @@ function renderRunEndMetricsInspector(el, sel, detail) {
       <div class="kv-grid">
         <div class="kv-k">延迟</div><div class="kv-v">${Number(m.elapsed_s || 0).toFixed(1)}s</div>
         <div class="kv-k">Token</div><div class="kv-v">${Number(m.total_tokens || 0).toLocaleString()}（in ${Number(m.input_tokens || 0).toLocaleString()} / out ${Number(m.output_tokens || 0).toLocaleString()}）</div>
-        <div class="kv-k">估算/实测成本</div><div class="kv-v">${esc(costTxt)}</div>
+        <div class="kv-k">参考成本</div><div class="kv-v">${esc(costTxt)}</div>
       </div>
-      <div class="m-explain"><strong>延迟</strong>：从开始到出答案一共等了多少秒。<br/><strong>成本</strong>：这道题按字量（Token）和缓存命中折合的人民币；新跑的题会按 DeepSeek 实际缓存命中精确计价，旧记录按闲时区间估算（未命中 ¥1/M、命中 ¥0.02/M、输出 ¥4/M，工作日高峰 ×2）。</div>
+      <div class="m-explain"><strong>延迟</strong>指从开始到出答案的秒数。<br/><strong>参考成本</strong>按 DeepSeek 闲时单价和 Token 用量估算，未计入平台差价、时段和代金券。实际扣费以各平台账单为准。</div>
     </div>
 
     <details class="m-raw-details">

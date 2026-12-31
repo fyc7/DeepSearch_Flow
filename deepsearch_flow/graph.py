@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from . import observations as obs
+
 import asyncio
 import json
 import re
@@ -96,7 +98,9 @@ LEAD_SYSTEM = """你是研究总控 `Lead`，目标是凭可核验原文证据�
 
 {skill_index}
 
-[硬约束] {constraints_json}
+[硬约束] {constraints_json}{static_question_block}"""
+
+LEAD_DYNAMIC_TEMPLATE = """[本轮实时状态快照 · 仅临时注入末尾不入历史，决策以此处最新账本为准]
 [猜测账本] {hypotheses_json}
 [已证伪] {rejected_json}
 [摘要] {summary_text}
@@ -118,8 +122,8 @@ MENTOR_ALIGN_PROMPT = """你是独立终审老师，仅依据本次提交的引�
 审查规则（任一未过则列入 `issues` 并置 `aligned=false`）：
 1. **指代与对齐**：先在 `target_entity` 写出最终疑问词回指的具体实体（多个相近实体须逐一区分），答案必须严格对应它；若不唯一，`final_answer` 仅放最可能极简主答案，不唯一说明放 `rationale`。
 2. **实证与算式**：`verified` 项须由引用原文直接推出（不偷换主语、不缺半句）；含数值或年份间隔约束时须显式写出 `A + Δ = B` 验算，不成立即驳回。
-3. **否定条件**：明确排他条件须有直接反证或完整列表；“尚无已知证据”类条件不强求显式否定句，改核“候选+属性”定向反查与来源覆盖度，并注明边界。
-4. **主干桥接 vs 旁支约束**：通向 `target_entity` 的必经主干缺失必须驳回；不影响唯一性的旁支缺失可标 `unverified` 并说明未闭环。
+3. **否定/穷尽条件**：明确排他条件须核查主要权威来源并排除高相关替代候选；当候选已获一手正面支撑、且已完成定向反查仍无反证时，允许放行并在 `rationale` 注明已检索边界，**不得仅因未抓齐 100% 全量全文逐字计词为 0 或剩余旁支未逐一枚举而驳回**。
+4. **主干桥接 vs 旁支约束**：通向 `target_entity` 的必经主干缺失必须驳回；不影响唯一性的旁支缺失可标 `unverified` 并说明未闭环，允许放行。
 5. **缺口关闭**：仅当本次引用直接解答旧缺口时填入 `resolved_issues`（附 `issue / citation_ids / reason`），否则保留在 `issues`。
 
 只输出合法 JSON：
@@ -135,7 +139,7 @@ FINALIZE_PROMPT = """搜索已收口，请仅基于真实证据总结（严禁�
 
 规则：
 1. `constraint_checklist` 须 1:1 原样覆盖全部硬约束；有直接原文支撑才标 `verified` 并填 `citation_id`，否则 `unverified`。
-2. `final_answer` 给出极简短答案（若不唯一，仅放最可能主答案，说明放 `rationale`；证据严重不足可留空）。
+2. `final_answer` 给出极简短答案（若不唯一，仅放最可能主答案，说明放 `rationale`；只要已有至少 1 条相关候选证据，必须给出最可能极简短答案，将未证实缺口与边界写入 `rationale`；仅当完全零候选线索时才留空）。
 3. `rationale` 分开写“已证实”与“未闭环缺口”。
 只输出合法 JSON：
 {{"final_answer": "", "rationale": "", "citation_ids": ["C1"], "constraint_checklist": [{{"constraint": "原硬约束", "status": "verified|unverified", "evidence": "依据", "citation_id": "C1"}}]}}"""
@@ -172,37 +176,32 @@ def validate_evidence_chain(
     min_constraints: int = 1,
     required_constraints: Optional[list[str]] = None,
 ) -> tuple[bool, list[str], list[dict[str, Any]]]:
-    """代码级证据链完备性门禁：不信口头声明，逐条校验状态、真实引用 ID 与只读 hard_constraints 1:1 覆盖。"""
+    """代码级证据链门禁：校验引用真实性与 hard_constraints 覆盖（兼容编号/H# 映射，避免抄写微差误杀）。"""
     normalized: list[dict[str, Any]] = []
     issues: list[str] = []
     valid_ids = {r.id.upper() for r in citations.all_records() if r.url.startswith(("http://", "https://")) and r.quote}
+    req_list = [str(x).strip() for x in (required_constraints or []) if str(x).strip()]
+    indexed_labels: list[str] = []
 
     for raw in constraint_checklist or []:
-        if hasattr(raw, "model_dump"):
-            raw = raw.model_dump()
+        raw = raw.model_dump() if hasattr(raw, "model_dump") else raw
         if not isinstance(raw, dict):
             continue
         raw_status = str(raw.get("status") or "").strip().lower()
-        if raw_status in ("verified", "satisfied", "supported", "pass", "passed", "true") or (
-            not raw_status and raw.get("satisfied") is True
-        ):
-            norm_status: Literal["verified", "unverified"] = "verified"
-        else:
-            norm_status = "unverified"
+        norm_status: Literal["verified", "unverified"] = (
+            "verified"
+            if raw_status in ("verified", "satisfied", "supported", "pass", "passed", "true")
+            or (not raw_status and raw.get("satisfied") is True)
+            else "unverified"
+        )
         cid = str(raw.get("citation_id") or "").strip().upper()
         if (not cid or cid not in valid_ids) and isinstance(raw.get("citation_ids"), list):
             cand_list = [str(x).strip().upper() for x in raw["citation_ids"] if str(x).strip()]
-            valid_hit = next((x for x in cand_list if x in valid_ids), "")
-            cid = valid_hit or (cand_list[0] if cand_list else cid)
-        ev_text = str(
-            raw.get("evidence") or raw.get("detail") or raw.get("note") or raw.get("reason") or ""
-        ).strip()[:240]
-        item = ConstraintCheck(
-            constraint=str(raw.get("constraint") or "").strip(),
-            status=norm_status,
-            evidence=ev_text,
-            citation_id=cid,
-        )
+            cid = next((x for x in cand_list if x in valid_ids), "") or (cand_list[0] if cand_list else cid)
+        ev_text = str(raw.get("evidence") or raw.get("detail") or raw.get("note") or raw.get("reason") or "").strip()[:240]
+        label = str(raw.get("constraint") or "").strip()
+        indexed_labels.append(str(raw.get("constraint_id") or "").strip().upper())
+        item = ConstraintCheck(constraint=label, status=norm_status, evidence=ev_text, citation_id=cid)
         if item.status == "verified":
             if not item.citation_id or item.citation_id not in valid_ids:
                 item.status = "unverified"
@@ -211,38 +210,28 @@ def validate_evidence_chain(
             issues.append(f"约束「{item.constraint[:30]}」尚未证实（unverified）")
         normalized.append(item.model_dump())
 
-    # P0：强制 1:1 覆盖只读 hard_constraints（禁止模型缩水/改写/偷换清单绕过门禁）
-    req_list = [str(x).strip() for x in (required_constraints or []) if str(x).strip()]
     if req_list:
         used_idx: set[int] = set()
-        for rc in req_list:
+        orig_len = len(indexed_labels)
+        for pos, rc in enumerate(req_list, start=1):
             rc_key = _norm_constraint_key(rc)
             if not rc_key:
                 continue
-            hit_idx: Optional[int] = None
-            for i, item in enumerate(normalized):
-                if i in used_idx:
-                    continue
-                it_key = _norm_constraint_key(item["constraint"])
-                if not it_key:
-                    continue
-                if it_key == rc_key:
-                    hit_idx = i
-                    break
-                # 兼容极小标点/前缀微差（覆盖率 ≥ 0.85），但绝不允许删减/改写成另一条短句
-                if (rc_key in it_key or it_key in rc_key) and (min(len(rc_key), len(it_key)) / max(len(rc_key), len(it_key))) >= 0.85:
-                    hit_idx = i
-                    break
+            aliases = {f"H{pos}", f"C_H{pos}", f"K{pos}", str(pos)}
+            hit_idx = next(
+                (
+                    i for i in range(orig_len)
+                    if i not in used_idx and (
+                        indexed_labels[i] in aliases
+                        or normalized[i]["constraint"].strip().upper() in aliases
+                        or _norm_constraint_key(normalized[i]["constraint"]) == rc_key
+                    )
+                ),
+                None,
+            )
             if hit_idx is None:
                 issues.append(f"遗漏只读硬约束未原样核对：「{rc[:36]}」")
-                normalized.append(
-                    ConstraintCheck(
-                        constraint=rc,
-                        status="unverified",
-                        evidence="提交清单遗漏该只读硬约束（门禁拦截）",
-                        citation_id="",
-                    ).model_dump()
-                )
+                normalized.append(ConstraintCheck(constraint=rc, status="unverified", evidence="提交清单遗漏该只读硬约束（门禁拦截）", citation_id="").model_dump())
             else:
                 used_idx.add(hit_idx)
     elif len(normalized) < max(1, min_constraints):
@@ -459,6 +448,100 @@ def serialize_checkpoint_state(
     }
 
 
+async def generate_brief(*, question: str, lead_llm, emitter, token_sink) -> tuple[ResearchBrief, bool]:
+    t0 = time.perf_counter()
+    resp = await lead_llm.ainvoke([HumanMessage(content=BRIEF_PROMPT.format(question=question))])
+    token_sink(extract_token_usage(resp))
+    if is_content_filtered(resp):
+        emitter.emit(
+            "node_end",
+            span_id="brief_plan",
+            agent="lead",
+            title="拆解硬约束触发模型服务端 content_filter（输出被清空）",
+            status="error",
+            elapsed_ms=int((time.perf_counter() - t0) * 1000),
+            data={"phase": "brief_plan", "finish_reason": "content_filter"},
+        )
+        raise ContentFilterError("模型服务端触发 content_filter（输出被清空，phase=brief_plan）")
+    raw = str(getattr(resp, "content", "") or "")
+    obs.record("brief_attempt", attempt=1, text=raw)
+    parsed = _parse_json_dict(raw) or {}
+    hard_constraints = [str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()]
+    brief_fallback = False
+    if not hard_constraints:
+        # v0.8.2: 简报 JSON 解析失败时自动重试 1 次，仍失败以原题保底，严禁 0 条铁律静默空跑
+        retry_prompt = (
+            BRIEF_PROMPT.format(question=question)
+            + "\n\n【格式纠正】：你上一次输出未成功解析出合法 JSON 或 hard_constraints 为空。"
+            "请严格只输出一个完整合法的 JSON 对象（不要注释、不要多余文字或代码块），确保 hard_constraints 非空。"
+        )
+        resp_retry = await lead_llm.ainvoke([HumanMessage(content=retry_prompt)])
+        token_sink(extract_token_usage(resp_retry))
+        if is_content_filtered(resp_retry):
+            emitter.emit(
+                "node_end",
+                span_id="brief_plan",
+                agent="lead",
+                title="拆解硬约束重试触发模型服务端 content_filter（输出被清空）",
+                status="error",
+                elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                data={"phase": "brief_plan_retry", "finish_reason": "content_filter"},
+            )
+            raise ContentFilterError("模型服务端触发 content_filter（输出被清空，phase=brief_plan_retry）")
+        raw_retry = str(getattr(resp_retry, "content", "") or "")
+        obs.record("brief_attempt", attempt=2, reason="empty_constraints_or_invalid_json", text=raw_retry)
+        parsed = _parse_json_dict(raw_retry) or {}
+        hard_constraints = [str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()]
+        if not hard_constraints:
+            hard_constraints = [question.strip()] if question.strip() else ["忠实回答原题"]
+            brief_fallback = True
+
+    hyps: list[HypothesisItem] = []
+    for idx, item in enumerate((parsed.get("hypotheses") or [])[:2], start=1):
+        if not isinstance(item, dict):
+            continue
+        claim = str(item.get("claim") or "").strip()
+        if not claim:
+            continue
+        hyps.append(
+            HypothesisItem(
+                id=f"H{idx}",
+                claim=claim,
+                mapped_constraint=str(item.get("mapped_constraint") or "").strip(),
+                suggested_query=str(item.get("suggested_query") or "").strip(),
+                confidence=_clamp_rubric(item.get("confidence"), 3),
+                scope_reduction=_clamp_rubric(item.get("scope_reduction"), 3),
+                verifiability=_clamp_rubric(item.get("verifiability"), 3),
+                score_reason=str(item.get("score_reason") or "").strip()[:140],
+                status="pending",
+            )
+        )
+
+    raw_entities = parsed.get("entities") or []
+    norm_entities: list[dict[str, str]] = []
+    if isinstance(raw_entities, list):
+        for ent in raw_entities[:10]:
+            if isinstance(ent, dict) and str(ent.get("orig") or "").strip():
+                norm_entities.append(
+                    {
+                        "slot": str(ent.get("slot") or f"E{len(norm_entities) + 1}").strip()[:16],
+                        "orig": str(ent.get("orig") or "").strip()[:120],
+                        "role": str(ent.get("role") or "").strip()[:120],
+                    }
+                )
+    brief = ResearchBrief(
+        core_question=str(parsed.get("core_question") or question),
+        answer_format=str(parsed.get("answer_format") or "短客观答案"),
+        target_ref=str(parsed.get("target_ref") or "").strip()[:240],
+        entities=norm_entities,
+        hard_constraints=hard_constraints,
+        hypotheses=hyps,
+        plan_steps=[str(x).strip() for x in (parsed.get("plan_steps") or []) if str(x).strip()],
+        done_criteria=[str(x).strip() for x in (parsed.get("done_criteria") or []) if str(x).strip()],
+    )
+    return brief, brief_fallback
+
+
 def build_flow_runtime(
     *,
     cfg: FlowConfig,
@@ -484,6 +567,7 @@ def build_flow_runtime(
         "subagent_runs": 0,
         "hypothesis_checks": initial_hypothesis_checks,
     }
+    lead_system = LEAD_SYSTEM
     lead_tools_schema = [
         task_schema_tool,
         verify_hypothesis_schema_tool,
@@ -495,6 +579,7 @@ def build_flow_runtime(
     mentor_model = mentor_llm if mentor_llm is not None else lead_llm
     dead_urls: set[tuple[str, str]] = set()
     url_cache: dict[str, Document] = {}
+    compress_cache: dict[tuple[str, str, str], Any] = {}
     seen_queries: set[str] = set()
 
     def _add_tokens(usage: dict[str, int]) -> None:
@@ -645,93 +730,11 @@ def build_flow_runtime(
         t0 = time.perf_counter()
         question = state["question"]
         emitter.emit("node_start", span_id="brief_plan", agent="lead", title="拆解只读硬约束与待验猜测清单", status="running")
-        resp = await lead_llm.ainvoke([HumanMessage(content=BRIEF_PROMPT.format(question=question))])
-        _add_tokens(extract_token_usage(resp))
-        if is_content_filtered(resp):
-            emitter.emit(
-                "node_end",
-                span_id="brief_plan",
-                agent="lead",
-                title="拆解硬约束触发模型服务端 content_filter（输出被清空）",
-                status="error",
-                elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                data={"phase": "brief_plan", "finish_reason": "content_filter"},
-            )
-            raise ContentFilterError("模型服务端触发 content_filter（输出被清空，phase=brief_plan）")
-        raw = str(getattr(resp, "content", "") or "")
-        parsed = _parse_json_dict(raw) or {}
-        hard_constraints = [str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()]
-        brief_fallback = False
-        if not hard_constraints:
-            # v0.8.2: 简报 JSON 解析失败时自动重试 1 次，仍失败以原题保底，严禁 0 条铁律静默空跑
-            retry_prompt = (
-                BRIEF_PROMPT.format(question=question)
-                + "\n\n【格式纠正】：你上一次输出未成功解析出合法 JSON 或 hard_constraints 为空。"
-                "请严格只输出一个完整合法的 JSON 对象（不要注释、不要多余文字或代码块），确保 hard_constraints 非空。"
-            )
-            resp_retry = await lead_llm.ainvoke([HumanMessage(content=retry_prompt)])
-            _add_tokens(extract_token_usage(resp_retry))
-            if is_content_filtered(resp_retry):
-                emitter.emit(
-                    "node_end",
-                    span_id="brief_plan",
-                    agent="lead",
-                    title="拆解硬约束重试触发模型服务端 content_filter（输出被清空）",
-                    status="error",
-                    elapsed_ms=int((time.perf_counter() - t0) * 1000),
-                    data={"phase": "brief_plan_retry", "finish_reason": "content_filter"},
-                )
-                raise ContentFilterError("模型服务端触发 content_filter（输出被清空，phase=brief_plan_retry）")
-            raw_retry = str(getattr(resp_retry, "content", "") or "")
-            parsed = _parse_json_dict(raw_retry) or {}
-            hard_constraints = [str(x).strip() for x in (parsed.get("hard_constraints") or []) if str(x).strip()]
-            if not hard_constraints:
-                hard_constraints = [question.strip()] if question.strip() else ["忠实回答原题"]
-                brief_fallback = True
-
-        hyps: list[HypothesisItem] = []
-        for idx, item in enumerate((parsed.get("hypotheses") or [])[:2], start=1):
-            if not isinstance(item, dict):
-                continue
-            claim = str(item.get("claim") or "").strip()
-            if not claim:
-                continue
-            hyps.append(
-                HypothesisItem(
-                    id=f"H{idx}",
-                    claim=claim,
-                    mapped_constraint=str(item.get("mapped_constraint") or "").strip(),
-                    suggested_query=str(item.get("suggested_query") or "").strip(),
-                    confidence=_clamp_rubric(item.get("confidence"), 3),
-                    scope_reduction=_clamp_rubric(item.get("scope_reduction"), 3),
-                    verifiability=_clamp_rubric(item.get("verifiability"), 3),
-                    score_reason=str(item.get("score_reason") or "").strip()[:140],
-                    status="pending",
-                )
-            )
-
-        raw_entities = parsed.get("entities") or []
-        norm_entities: list[dict[str, str]] = []
-        if isinstance(raw_entities, list):
-            for ent in raw_entities[:10]:
-                if isinstance(ent, dict) and str(ent.get("orig") or "").strip():
-                    norm_entities.append(
-                        {
-                            "slot": str(ent.get("slot") or f"E{len(norm_entities) + 1}").strip()[:16],
-                            "orig": str(ent.get("orig") or "").strip()[:120],
-                            "role": str(ent.get("role") or "").strip()[:120],
-                        }
-                    )
-        brief = ResearchBrief(
-            core_question=str(parsed.get("core_question") or question),
-            answer_format=str(parsed.get("answer_format") or "短客观答案"),
-            target_ref=str(parsed.get("target_ref") or "").strip()[:240],
-            entities=norm_entities,
-            hard_constraints=hard_constraints,
-            hypotheses=hyps,
-            plan_steps=[str(x).strip() for x in (parsed.get("plan_steps") or []) if str(x).strip()],
-            done_criteria=[str(x).strip() for x in (parsed.get("done_criteria") or []) if str(x).strip()],
+        brief, brief_fallback = await generate_brief(
+            question=question, lead_llm=lead_llm, emitter=emitter, token_sink=_add_tokens,
         )
+        obs.record("brief", brief=brief.model_dump(), fallback=brief_fallback)
+        hyps = brief.hypotheses
         msgs: list[BaseMessage] = [HumanMessage(content=f"请研究并给出以下问题的唯一短客观答案（始终忠实硬约束，猜测须先核验）：\n{question}")]
         out: dict[str, Any] = {
             "brief": brief.model_dump(),
@@ -817,32 +820,44 @@ def build_flow_runtime(
             ),
         )
         cit_lines = [f"- [{c.id}] {'✓' if c.verified else '·'}{citation_quality_tag(c)} {c.title or c.url[:48]}" for c in citations.all_records()[-28:]]
+        # v0.8.12 (PC-1): 动静分离保 Prefix Cache —— 整题恒定信息冻结进 SystemMessage，
+        # 每轮动态变化的账本/索引/摘要/导师块改用末尾临时 HumanMessage 注入（不写入 FlowState["messages"]）
+        static_question_block = ""
+        if brief_dict.get("target_ref") or brief_dict.get("entities"):
+            static_question_block += "\n\n【原题实体槽位与回指提示】\n" + json.dumps(
+                {"entities": brief_dict.get("entities") or [], "target_ref": brief_dict.get("target_ref") or ""},
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        if re.search(r"[\u4e00-\u9fff]", state["question"]):
+            static_question_block += "\n\n【语种平衡提示】：原题包含非英文表述，请避免连续多轮仅派单一外文方向探索，每轮尽量保留至少 1~2 次原题语种并行检索。"
+
         mg = (state.get("mentor_guidance") or "").strip()
         mentor_block = f"\n\n=== 外侧老师纠偏提醒 ===\n{mg}\n请优先评估并回应上述方向建议（或用新证据说明为何坚持原方向）。" if mg else ""
-        if re.search(r"[\u4e00-\u9fff]", state["question"]):
-            mentor_block += "\n\n【语种平衡提示】：原题包含非英文表述，请避免连续多轮仅派单一外文方向探索，每轮尽量保留至少 1~2 次原题语种并行检索。"
-        if brief_dict.get("target_ref") or brief_dict.get("entities"):
-            mentor_block += "\n\n【原题实体槽位与回指提示】\n" + json.dumps(
-                {"target_ref": brief_dict.get("target_ref") or "", "entities": brief_dict.get("entities") or []},
-                ensure_ascii=False,
-            )
         last_review = previous_watch(state.get("mentor_reviews") or [])
         if last_review.get("method_advice") and not last_review.get("intervened"):
             mentor_block += "\n\n检索方法建议（不改变待验方向）\n" + last_review["method_advice"]
+        elif not last_review.get("intervened") and last_review.get("on_track") == "ready_to_finish" and last_review.get("observed_guidance"):
+            mentor_block += "\n\n外侧老师轻提醒（可评估收口）\n" + last_review["observed_guidance"]
         sys_msg = SystemMessage(
-            content=LEAD_SYSTEM.format(
+            content=lead_system.format(
                 max_conc=cfg.guardrails.max_subagent_concurrency,
                 skill_index=skills.render_index_prompt(),
-                constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2),
-                hypotheses_json=json.dumps(ordered_hyps, ensure_ascii=False, indent=2),
-                rejected_json=json.dumps(rejected_list, ensure_ascii=False, indent=2),
+                constraints_json=json.dumps(brief_dict.get("hard_constraints") or [], ensure_ascii=False, indent=2, sort_keys=True),
+                static_question_block=static_question_block,
+            )
+        )
+        dynamic_msg = HumanMessage(
+            content=LEAD_DYNAMIC_TEMPLATE.format(
+                hypotheses_json=json.dumps(ordered_hyps, ensure_ascii=False, indent=2, sort_keys=True),
+                rejected_json=json.dumps(rejected_list, ensure_ascii=False, indent=2, sort_keys=True),
                 summary_text=summary_text or "（暂无）",
-                aliases_json=json.dumps(state.get("known_aliases") or {}, ensure_ascii=False),
+                aliases_json=json.dumps(state.get("known_aliases") or {}, ensure_ascii=False, sort_keys=True),
                 citation_index="\n".join(cit_lines) or "（暂无引用）",
                 mentor_block=mentor_block,
             )
         )
-        resp = await lead_with_tools.ainvoke([sys_msg] + messages)
+        resp = await lead_with_tools.ainvoke([sys_msg] + messages + [dynamic_msg])
         _add_tokens(extract_token_usage(resp))
         if is_content_filtered(resp):
             emitter.emit(
@@ -859,6 +874,7 @@ def build_flow_runtime(
         messages.append(resp)
 
         tcs = getattr(resp, "tool_calls", None) or []
+        obs.decision(round_no, messages, [sys_msg.content, dynamic_msg.content], tcs, budget, resp)
         tc_names = [str(tc.get("name") or "") for tc in tcs]
         emitter.emit(
             "lead_turn",
@@ -1013,10 +1029,12 @@ def build_flow_runtime(
                     required_constraints=hard_c,
                 )
                 has_budget, _ = budget.check()
-                # P0 过关后，再由外侧独立老师做“答问对齐 + 伪确认/否定条件”硬终审
-                if is_complete and not has_budget:
+                # 仅在无硬错误（假引用/空引用/遗漏约束）时进入终审；旁支 unverified 交由终审老师裁决，不提前一刀切拦截
+                hard_issues = [x for x in issues if "尚未证实（unverified）" not in x]
+                gate = is_complete
+                if not hard_issues and not has_budget:
                     is_complete = False  # 必须走收口终审，未审不能标记为完整
-                if is_complete and has_budget:
+                if not hard_issues and has_budget:
                     aligned, m_issues, m_guidance, m_reason, resolved = await _run_mentor_align(
                         question=state["question"],
                         brief_dict=brief_dict,
@@ -1028,16 +1046,38 @@ def build_flow_runtime(
                         extra_cids=cand_cids,
                         open_issues=previous_watch(mentor_reviews).get("open_issues"),
                     )
+                    cand_key = _norm_constraint_key(cand_answer)
+                    prev_substantive = [
+                        r for r in mentor_reviews
+                        if r.get("phase") == "final_align" and not r.get("aligned")
+                        and r.get("reason") != "终审未完成"
+                        and _norm_constraint_key(r.get("candidate_answer", "")) == cand_key
+                    ]
                     mentor_reviews.append(
                         {"round": round_no, "phase": "final_align", "aligned": aligned, "reason": m_reason,
-                         "issues": m_issues, "guidance": m_guidance, "resolved_issues": resolved}
+                         "candidate_answer": cand_answer, "issues": m_issues, "guidance": m_guidance,
+                         "resolved_issues": resolved}
                     )
                     if not aligned:
                         is_complete = False
                         issues.extend(m_issues or [f"外侧老师终审驳回：{m_reason or '答案与原题要求未严格对齐'}"])
                         if m_guidance:
                             mentor_guidance = m_guidance
-                if not is_complete and has_budget:
+                        # 排除终审异常；同一候选若因相同未闭环缺口再次被驳回，或累计实审驳回 ≥3 次，则直接收口防死循环
+                        prev_issue_keys = {_norm_constraint_key(x) for r in prev_substantive for x in (r.get("issues") or [])}
+                        same_gap = bool(prev_issue_keys & {_norm_constraint_key(x) for x in m_issues})
+                        force_accept_repeat = bool(
+                            cand_answer and m_reason != "终审未完成"
+                            and (len(prev_substantive) >= 2 or (len(prev_substantive) >= 1 and same_gap))
+                        )
+                    else:
+                        is_complete = True
+                        force_accept_repeat = False
+                else:
+                    force_accept_repeat = False
+                obs.audit(round_no, cand_answer, cand_rat, cand_cids, cand_checks, citations,
+                          is_complete, (not has_budget) or force_accept_repeat, issues, gate)
+                if not is_complete and has_budget and not force_accept_repeat:
                     emitter.emit(
                         "middleware_block",
                         span_id=f"{span_id}_gate_reject",
@@ -1167,6 +1207,7 @@ def build_flow_runtime(
                 cancel_event=cancel_event,
                 dead_urls=dead_urls,
                 url_cache=url_cache,
+                compress_cache=compress_cache,
                 seen_queries=seen_queries,
             )
             return ("hyp", tc_id, updated, errs, als, rej, def_child)
@@ -1207,6 +1248,7 @@ def build_flow_runtime(
                 avoid_scope=avoid_scope if atype == "explorer" else None,
                 dead_urls=dead_urls,
                 url_cache=url_cache,
+                compress_cache=compress_cache,
                 seen_queries=seen_queries,
                 cancel_event=cancel_event,
             )
@@ -1411,8 +1453,8 @@ def build_flow_runtime(
                 ]
                 hits = [t for t in set(tokens_h) if t.lower() in new_blob]
                 if len(hits) >= 2:
+                    # 唤起回 pending 按正常 rubric 排序，不设 retry_priority（该标志仅留给源报错重试）
                     h["status"] = "pending"
-                    h["retry_priority"] = True
                     emitter.emit(
                         "hypothesis_awoken",
                         parent_id=span_id,
@@ -1422,6 +1464,7 @@ def build_flow_runtime(
                         data={"hypothesis_id": h["id"], "hits": hits[:5]},
                     )
         brief_dict["hypotheses"] = hypotheses
+        obs.before_review(round_no, hypotheses, rejected_clues, new_tool_msgs, citations, cits_before, budget)
         if not done_flag:
             review_start = time.perf_counter()
             # v0.8.1: 基于子代理与核验器真实执行过的搜索词统计语种（修复此前误统计 Lead 中文 instruction 的 Bug）
@@ -1459,6 +1502,8 @@ def build_flow_runtime(
             brief_dict["hypotheses"] = hypotheses
             revision_log.extend(watch_rec["applied_ops"])
             mentor_reviews.append(watch_rec)
+        obs.record("outcome", round=round_no, ledger=hypotheses, rejected=rejected_clues,
+                   results=[m.content for m in new_tool_msgs], reviews=[r for r in mentor_reviews if r.get("round") == round_no])
         messages.extend(new_tool_msgs)
         out: dict[str, Any] = {
             "brief": brief_dict,
@@ -1563,6 +1608,7 @@ def build_flow_runtime(
             min_constraints=min_c,
             required_constraints=hard_constraints,
         )
+        gate, original_rat = is_complete, rat
         mentor_reviews_fin = list(state.get("mentor_reviews") or [])
         if not ans:
             is_complete = False
@@ -1587,6 +1633,8 @@ def build_flow_runtime(
                 is_complete = False
                 issues.extend(m_issues or [f"外侧老师终审未通过：{m_reason}"])
                 rat = (rat + f"\n[外侧老师终审提示] {m_reason}").strip()
+        obs.audit(int(state.get("lead_round", 0)), ans, original_rat, cids, checks_raw, citations,
+                  is_complete, True, issues, gate)
         emitter.emit(
             "node_end",
             span_id="finalize",

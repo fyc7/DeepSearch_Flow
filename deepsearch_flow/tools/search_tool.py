@@ -6,11 +6,15 @@
 """
 from __future__ import annotations
 
+from .. import observations as obs
+
 import asyncio
+import json
 import os
 import time
-from typing import List, Optional, Protocol
-from urllib.parse import urlparse
+from itertools import zip_longest
+from typing import Any, List, Optional, Protocol
+from urllib.parse import quote_plus, urlparse
 
 import httpx
 
@@ -18,6 +22,7 @@ from ..config import RetrievalConfig
 from ..schemas import SearchBatch, SearchResult
 from ..workspace import RunWorkspace
 from .fetch_tool import get_cached_ssl_context
+from .search_quota import MeteredSearcher
 
 
 class AsyncSearcher(Protocol):
@@ -27,7 +32,178 @@ class AsyncSearcher(Protocol):
         ...
 
 
-class SerperSearcher:
+_GAIA_LEAK_MARKERS = (
+    "gaia_web",
+    "gaia-subset",
+    "gaia_val",
+    "gaia-benchmark",
+    "gaia_validation_results",
+    "adk-gaia",
+    "prm-v0",
+)
+
+
+def _is_gaia_leak_url(url: str, title: str = "") -> bool:
+    hay = f"{url} {title}".lower()
+    return any(m in hay for m in _GAIA_LEAK_MARKERS)
+
+
+class LinkupSearcher(MeteredSearcher):
+    """Linkup 纯检索适配器（硬锁 outputType='searchResults'，绝不调用代答或 deep 模式）。"""
+
+    ENDPOINT = "https://api.linkup.so/v1/search"
+
+    def __init__(
+        self,
+        api_key: str,
+        max_results: int = 5,
+        timeout_s: float = 20.0,
+        depth: str = "fast",
+        snippet_max_chars: int = 800,
+    ):
+        self.name = "linkup"
+        self.api_key = api_key
+        self.max_results = max(1, int(max_results))
+        self.timeout_s = max(5.0, float(timeout_s or 20.0))
+        d = (depth or "fast").strip().lower()
+        # 硬禁用 deep：只允许纯检索速度档位。
+        self.depth = d if d in ("flash", "fast", "standard") else "fast"
+        self.snippet_max_chars = max(100, int(snippet_max_chars or 800))
+
+    async def _search(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        payload = {
+            "q": query,
+            "depth": self.depth,
+            "outputType": "searchResults",
+            "maxResults": self.max_results,
+        }
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        async with httpx.AsyncClient(
+            timeout=self.timeout_s,
+            follow_redirects=True,
+            trust_env=False,
+            verify=get_cached_ssl_context(),
+        ) as client:
+            resp = await client.post(self.ENDPOINT, headers=headers, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        out: list[SearchResult] = []
+        for item in data.get("results") or []:
+            url = (item.get("url") or "").strip()
+            title = (item.get("name") or item.get("title") or url).strip()
+            try:
+                parsed = urlparse(url)
+            except ValueError:
+                continue
+            if not title or parsed.scheme not in ("http", "https") or not parsed.hostname:
+                continue
+            if _is_gaia_leak_url(url, title):
+                continue
+            raw_content = (item.get("content") or item.get("snippet") or "").strip()
+            snippet = raw_content[: self.snippet_max_chars] if raw_content else None
+            out.append(SearchResult(title=title, url=url, snippet=snippet, source=self.name))
+            if len(out) >= self.max_results:
+                break
+        return out, None
+
+    async def search(self, query: str) -> List[SearchResult]:
+        rows, _ = await self.search_with_error(query)
+        return rows
+
+
+class BrightDataSerpSearcher(MeteredSearcher):
+    """Bright Data SERP API（Direct JSON parsed_light；不启用 resolve-links 以避免 captcha/502）。"""
+
+    ENDPOINT = "https://ub.api.brightdata.com/request"
+
+    def __init__(
+        self,
+        api_key: str,
+        zone: str = "deepsearch_serp",
+        max_results: int = 5,
+        timeout_s: float = 20.0,
+    ):
+        self.name = "brightdata"
+        self.api_key = api_key
+        self.zone = (zone or "deepsearch_serp").strip() or "deepsearch_serp"
+        self.max_results = max_results
+        self.timeout_s = max(5.0, float(timeout_s or 20.0))
+
+    @staticmethod
+    def _parse_organic(body: Any, source: str, max_results: int) -> List[SearchResult]:
+        if isinstance(body, str):
+            text = body.strip()
+            if not text.startswith("{"):
+                return []
+            try:
+                body = json.loads(text)
+            except ValueError:
+                return []
+        if not isinstance(body, dict):
+            return []
+        out: list[SearchResult] = []
+        for item in body.get("organic") or []:
+            title = (item.get("title") or "").strip()
+            link = (item.get("link") or "").strip()
+            try:
+                parsed = urlparse(link)
+            except ValueError:
+                continue
+            # 未启用 resolve-links 时，后排结果可能是 /goto?url=... 相对跳转，不能当可抓取 URL。
+            if not title or parsed.scheme not in ("http", "https") or not parsed.hostname:
+                continue
+            snippet = (item.get("description") or item.get("snippet") or "").strip() or None
+            out.append(SearchResult(title=title, url=link, snippet=snippet, source=source))
+            if len(out) >= max_results:
+                break
+        return out
+
+    async def _search(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        google_url = f"https://www.google.com/search?q={quote_plus(query)}&hl=en&gl=us&brd_json=1"
+        payload = {"zone": self.zone, "url": google_url, "format": "json", "data_format": "parsed_light"}
+        headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+        last_err: Optional[str] = None
+        async with httpx.AsyncClient(
+            timeout=self.timeout_s,
+            follow_redirects=True,
+            trust_env=False,
+            verify=get_cached_ssl_context(),
+        ) as client:
+            for attempt in range(2):
+                try:
+                    resp = await client.post(self.ENDPOINT, headers=headers, json=payload)
+                    resp.raise_for_status()
+                    data = resp.json()
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in (502, 503, 504) and attempt == 0:
+                        last_err = f"brightdata_http_{exc.response.status_code}"
+                        await asyncio.sleep(0.6)
+                        continue
+                    raise
+                except httpx.TimeoutException as exc:
+                    last_err = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+                    if attempt == 0:
+                        await asyncio.sleep(0.6)
+                        continue
+                    return [], last_err
+                inner_status = data.get("status_code")
+                if isinstance(inner_status, int) and inner_status >= 400:
+                    inner_hdrs = {str(k).lower(): v for k, v in (data.get("headers") or {}).items()}
+                    err_code = inner_hdrs.get("x-brd-error-code") or inner_hdrs.get("x-brd-error") or ""
+                    last_err = f"brightdata_inner_{inner_status}" + (f" ({err_code})" if err_code else "")
+                    if inner_status >= 500 and attempt == 0:
+                        await asyncio.sleep(0.6)
+                        continue
+                    return [], last_err
+                return self._parse_organic(data.get("body"), self.name, self.max_results), None
+        return [], last_err
+
+    async def search(self, query: str) -> List[SearchResult]:
+        rows, _ = await self.search_with_error(query)
+        return rows
+
+
+class SerperSearcher(MeteredSearcher):
     def __init__(self, api_key: str, max_results: int = 5, timeout_s: float = 20.0, safe: str = "active"):
         self.name = "serper"
         self.api_key = api_key
@@ -35,18 +211,15 @@ class SerperSearcher:
         self.timeout_s = timeout_s
         self.safe = (safe or "active").strip().lower()
 
-    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
-                resp = await client.post(
-                    "https://google.serper.dev/search",
-                    headers={"X-API-KEY": self.api_key, "Content-Type": "application/json"},
-                    json={"q": query, "num": self.max_results, "safe": self.safe},
-                )
-                resp.raise_for_status()
-                data = resp.json()
-        except Exception as e:
-            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+    async def _search(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
+            resp = await client.post(
+                "https://google.serper.dev/search",
+                headers={"X-API-KEY": self.api_key, "Content-Type": "application/json"},
+                json={"q": query, "num": self.max_results, "safe": self.safe},
+            )
+            resp.raise_for_status()
+            data = resp.json()
         out: list[SearchResult] = []
         for item in data.get("organic") or []:
             title = (item.get("title") or "").strip()
@@ -87,7 +260,7 @@ class AliyunIQSSearcher:
         payload = {
             "query": query,
             "engineType": self.engine_type,
-            "contents": {"mainText": False, "markdownText": False, "summary": False, "rerankScore": True},
+            "contents": {"mainText": False, "markdownText": False, "summary": False, "rerankScore": False},
         }
         try:
             async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
@@ -101,7 +274,7 @@ class AliyunIQSSearcher:
         for item in items:
             title = (item.get("title") or "").strip()
             link = (item.get("link") or "").strip()
-            snippet = item.get("snippet") or item.get("summary") or item.get("mainText")
+            snippet = item.get("snippet")
             if title and link:
                 out.append(SearchResult(title=title, url=link, snippet=snippet, source=self.name))
         return out[: self.max_results], None
@@ -124,7 +297,7 @@ class BochaSearcher:
                 resp = await client.post(
                     "https://api.bochaai.com/v1/web-search",
                     headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-                    json={"query": query, "summary": True, "count": self.max_results, "page": 1},
+                    json={"query": query, "summary": False, "count": self.max_results, "page": 1},
                 )
                 resp.raise_for_status()
                 data = resp.json()
@@ -146,7 +319,7 @@ class BochaSearcher:
         return rows
 
 
-class TavilySearcher:
+class TavilySearcher(MeteredSearcher):
     """Tavily Search API（免绑卡每月 1,000 credits；默认 basic=1 credit/次）。"""
 
     def __init__(
@@ -163,24 +336,21 @@ class TavilySearcher:
         depth = (search_depth or "basic").strip().lower()
         self.search_depth = depth if depth in ("basic", "advanced", "fast", "ultra-fast") else "basic"
 
-    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
-                resp = await client.post(
-                    "https://api.tavily.com/search",
-                    headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-                    json={
-                        "query": query,
-                        "search_depth": self.search_depth,
-                        "max_results": self.max_results,
-                        "include_answer": False,
-                        "include_raw_content": False,
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-        except Exception as e:
-            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+    async def _search(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
+            resp = await client.post(
+                "https://api.tavily.com/search",
+                headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
+                json={
+                    "query": query,
+                    "search_depth": self.search_depth,
+                    "max_results": self.max_results,
+                    "include_answer": False,
+                    "include_raw_content": False,
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
         out: list[SearchResult] = []
         for item in data.get("results") or []:
             url = (item.get("url") or "").strip()
@@ -195,9 +365,7 @@ class TavilySearcher:
         return rows
 
 
-class ExaSearcher:
-    """Exa AI Search API（免绑卡每月 $10；默认 lite 模式约 2,500 次/月，附 highlights）。"""
-
+class ExaSearcher(MeteredSearcher):
     def __init__(
         self,
         api_key: str,
@@ -211,23 +379,20 @@ class ExaSearcher:
         self.timeout_s = timeout_s
         self.search_type = (search_type or "lite").strip().lower() or "lite"
 
-    async def search_with_error(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
-                resp = await client.post(
-                    "https://api.exa.ai/search",
-                    headers={"x-api-key": self.api_key, "Content-Type": "application/json"},
-                    json={
-                        "query": query,
-                        "type": self.search_type,
-                        "numResults": self.max_results,
-                        "contents": {"highlights": True},
-                    },
-                )
-                resp.raise_for_status()
-                data = resp.json()
-        except Exception as e:
-            return [], f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+    async def _search(self, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        async with httpx.AsyncClient(timeout=self.timeout_s, follow_redirects=True, verify=get_cached_ssl_context()) as client:
+            resp = await client.post(
+                "https://api.exa.ai/search",
+                headers={"x-api-key": self.api_key, "Content-Type": "application/json"},
+                json={
+                    "query": query,
+                    "type": self.search_type,
+                    "numResults": self.max_results,
+                    "contents": {"highlights": True},
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
         out: list[SearchResult] = []
         for item in data.get("results") or []:
             url = (item.get("url") or "").strip()
@@ -244,7 +409,9 @@ class ExaSearcher:
 
 
 class DuckDuckGoSearcher:
-    """免费多后端搜索器（ddgs）：优先 yahoo，短退避重试 1 次后按序切 duckduckgo / brave，并保留每源明细状态。"""
+    """ddgs 默认先查 DuckDuckGo，无结果或失败时依次尝试 Yahoo、Brave。"""
+
+    DEFAULT_BACKENDS = ("duckduckgo", "yahoo", "brave")
 
     def __init__(
         self,
@@ -259,8 +426,8 @@ class DuckDuckGoSearcher:
         if backends is not None:
             self.backends = tuple(b.strip().lower() for b in backends if b.strip())
         else:
-            env_b = os.getenv("DDGS_BACKENDS", "yahoo,duckduckgo,brave").strip()
-            self.backends = tuple(b.strip().lower() for b in env_b.split(",") if b.strip()) or ("yahoo", "duckduckgo", "brave")
+            env_b = os.getenv("DDGS_BACKENDS", "")
+            self.backends = tuple(b.strip().lower() for b in env_b.split(",") if b.strip()) or self.DEFAULT_BACKENDS
         self.retry_backoff_s = max(0.0, float(retry_backoff_s))
 
     @staticmethod
@@ -279,7 +446,12 @@ class DuckDuckGoSearcher:
             for r in rows or []:
                 url = (r.get("href") or "").strip()
                 title = (r.get("title") or "").strip()
-                if url and title:
+                # DDGS 偶尔返回站内跳转路径，不能把它当成可抓取的网页。
+                try:
+                    parsed = urlparse(url)
+                except ValueError:
+                    continue
+                if title and parsed.scheme in ("http", "https") and parsed.hostname:
                     out.append(SearchResult(title=title, url=url, snippet=r.get("body"), source=f"ddgs:{backend}"))
         return out
 
@@ -383,7 +555,7 @@ class WikipediaSearcher:
 
 
 class MultiSourceSearcher:
-    """并发多源搜索 + URL 归一化去重 + 按需免费源兜底（主力源足够时不触发兜底，避免超时噪声）。"""
+    """主源并发查询。去重后按需逐个补查备用源，满足条数即停止。"""
 
     def __init__(
         self,
@@ -411,7 +583,20 @@ class MultiSourceSearcher:
             netloc = netloc[4:]
         return f"{parsed.scheme.lower()}://{netloc}{parsed.path}".rstrip("/")
 
+    def plan_sources(self) -> tuple[list[AsyncSearcher], list[AsyncSearcher]]:
+        def deferred(source: AsyncSearcher) -> bool:
+            return isinstance(source, MeteredSearcher) and source.deprioritized()
+
+        primary, fallback, depleted = [], [], []
+        for group, ready in ((self.searchers, primary), (self.fallback_searchers, fallback)):
+            for source in group:
+                (depleted if deferred(source) else ready).append(source)
+        return primary, fallback + depleted
+
     async def _call_one(self, searcher: Any, query: str) -> tuple[List[SearchResult], Optional[str]]:
+        if obs.enabled():
+            obs.record("provider", name=getattr(searcher, "name", "unknown"), query=query,
+                       paused=isinstance(searcher, MeteredSearcher) and searcher.deprioritized())
         if hasattr(searcher, "search_with_error"):
             return await searcher.search_with_error(query)
         rows = await searcher.search(query)
@@ -465,40 +650,39 @@ class MultiSourceSearcher:
                         for r in rows
                     ]
                 )
+            if obs.enabled():
+                obs.record("sources", query=query, names=[getattr(s, "name", "?") for s in group],
+                           rows=[[r.model_dump() for r in bucket] for bucket in bkts], errors=list(se))
             return bkts, sc, se
 
         def _merge_into(merged_list: list[SearchResult], seen_set: set[str], bkts: list[list[SearchResult]]) -> None:
-            cursor = 0
-            while len(merged_list) < self.max_results:
-                progressed = False
-                for bucket in bkts:
-                    if cursor >= len(bucket):
+            # 首条命中可能重复，仍需检查该源后面的链接。
+            for rows in zip_longest(*bkts):
+                for row in rows:
+                    if row is None:
                         continue
-                    row = bucket[cursor]
                     norm = self._normalize_url(row.url)
                     if norm and norm not in seen_set:
                         seen_set.add(norm)
                         merged_list.append(row)
-                        progressed = True
                         if len(merged_list) >= self.max_results:
-                            break
-                if not progressed:
-                    break
-                cursor += 1
+                            return
 
-        buckets, source_counts, source_errors = await _run_group(self.searchers)
+        primary, fallbacks = self.plan_sources()
+        buckets, source_counts, source_errors = await _run_group(primary)
         merged: list[SearchResult] = []
         seen: set[str] = set()
         _merge_into(merged, seen, buckets)
 
-        total_called = len(self.searchers)
-        # P1：仅当主力源全部失败或去重结果不足 fallback_min_results 时，才按需触发免费兜底源
-        if self.fallback_searchers and len(merged) < self.fallback_min_results:
-            fb_bkts, fb_sc, fb_se = await _run_group(self.fallback_searchers)
+        total_called = len(primary)
+        for fallback in fallbacks:
+            if len(merged) >= min(self.fallback_min_results, self.max_results):
+                break
+            fb_bkts, fb_sc, fb_se = await _run_group([fallback])
             source_counts.update(fb_sc)
             source_errors.update(fb_se)
             _merge_into(merged, seen, fb_bkts)
-            total_called += len(self.fallback_searchers)
+            total_called += 1
 
         if merged:
             empty_reason = "ok"
@@ -523,17 +707,44 @@ class MultiSourceSearcher:
 
 
 def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
-    specs = [x.strip().lower() for x in cfg.search_sources.split(",") if x.strip()]
+    specs = dict.fromkeys(x.strip().lower() for x in cfg.search_sources.split(",") if x.strip())
     primaries: list[AsyncSearcher] = []
     fallbacks: list[AsyncSearcher] = []
+    ddg = None
+    exa = None
     serper_key = os.getenv("SERPER_API_KEY", "").strip()
+    linkup_key = os.getenv("LINKUP_API_KEY", "").strip()
+    brightdata_key = os.getenv("BRIGHT_DATA_API_KEY", "").strip()
     iqs_key = os.getenv("IQS_API_KEY", "").strip()
     bocha_key = os.getenv("BOCHA_API_KEY", "").strip()
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     exa_key = os.getenv("EXA_API_KEY", "").strip()
 
     for spec in specs:
-        if spec in ("serper", "google") and serper_key:
+        if spec == "linkup" and linkup_key:
+            try:
+                snip_max = int(os.getenv("LINKUP_SNIPPET_MAX_CHARS", "800"))
+            except ValueError:
+                snip_max = 800
+            primaries.append(
+                LinkupSearcher(
+                    api_key=linkup_key,
+                    max_results=cfg.per_source_results,
+                    timeout_s=cfg.search_timeout_s,
+                    depth=os.getenv("LINKUP_DEPTH", "fast").strip().lower() or "fast",
+                    snippet_max_chars=snip_max,
+                )
+            )
+        elif spec in ("brightdata", "bright_data", "brd") and brightdata_key:
+            primaries.append(
+                BrightDataSerpSearcher(
+                    api_key=brightdata_key,
+                    zone=os.getenv("BRIGHT_DATA_SERP_ZONE", "deepsearch_serp").strip() or "deepsearch_serp",
+                    max_results=cfg.per_source_results,
+                    timeout_s=cfg.search_timeout_s,
+                )
+            )
+        elif spec in ("serper", "google") and serper_key:
             primaries.append(
                 SerperSearcher(
                     api_key=serper_key,
@@ -565,28 +776,37 @@ def build_multi_searcher(cfg: RetrievalConfig) -> MultiSourceSearcher:
                 )
             )
         elif spec == "exa" and exa_key:
-            primaries.append(
-                ExaSearcher(
-                    api_key=exa_key,
-                    max_results=cfg.per_source_results,
-                    timeout_s=cfg.search_timeout_s,
-                    search_type=os.getenv("EXA_SEARCH_TYPE", "lite").strip().lower() or "lite",
-                )
+            exa = ExaSearcher(
+                api_key=exa_key,
+                max_results=cfg.per_source_results,
+                timeout_s=cfg.search_timeout_s,
+                search_type=os.getenv("EXA_SEARCH_TYPE", "lite").strip().lower() or "lite",
             )
         elif spec in ("duckduckgo", "ddg"):
-            fallbacks.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
+            ddg = DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s)
         elif spec in ("wikipedia", "wiki"):
             fallbacks.append(WikipediaSearcher(max_results=min(cfg.per_source_results, 10), timeout_s=min(cfg.search_timeout_s, 15.0)))
 
-    if primaries:
-        max_results = max(cfg.max_results, cfg.per_source_results * len(primaries))
-        return MultiSourceSearcher(
-            searchers=primaries,
-            fallback_searchers=fallbacks,
-            fallback_min_results=max(1, int(os.getenv("FALLBACK_MIN_RESULTS", "3"))),
-            max_results=max_results,
-        )
-    if not fallbacks:
-        fallbacks.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
-    max_results = max(cfg.max_results, cfg.per_source_results * len(fallbacks))
-    return MultiSourceSearcher(searchers=fallbacks, max_results=max_results)
+    # 默认优先 DuckDuckGo，Exa 最后。仅显式配置时并行查询指定的首批来源。
+    if ddg is not None:
+        fallbacks = primaries + fallbacks
+        primaries = [ddg]
+    if exa is not None:
+        fallbacks.append(exa)
+    if cfg.search_primary_sources:
+        available = {s.name: s for s in primaries + fallbacks}
+        requested = dict.fromkeys(x.strip().lower() for x in cfg.search_primary_sources.split(","))
+        selected = [available[name] for name in requested if name in available]
+        if selected:
+            primaries = selected
+            fallbacks = [s for name, s in available.items() if name not in requested]
+    if not primaries and fallbacks:
+        primaries.append(fallbacks.pop(0))
+    if not primaries:
+        primaries.append(DuckDuckGoSearcher(max_results=cfg.per_source_results, timeout_s=cfg.search_timeout_s))
+    return MultiSourceSearcher(
+        searchers=primaries,
+        fallback_searchers=fallbacks,
+        fallback_min_results=max(1, int(os.getenv("FALLBACK_MIN_RESULTS", "3"))),
+        max_results=max(cfg.max_results, cfg.per_source_results * len(primaries)),
+    )

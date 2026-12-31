@@ -1,6 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["deepsearch_flow*", "web*"]
+
+[tool.setuptools.package-data]
+web = ["static/*"]
+
 [project]
 name = "deepsearch-flow"
-version = "0.7.4"
+version = "1.0.0"
 description = "Slimmed-down DeerFlow 2.2 x DeepSearch multi-hop web research framework with LangGraph, onion middlewares, progressive skills, and a 3-pane Trace UI."
 requires-python = ">=3.11"
 dependencies = [

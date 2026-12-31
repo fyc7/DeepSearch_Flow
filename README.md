@@ -1,51 +1,63 @@
 # DeepSearch_Flow
 
-融合 **DeerFlow 2.2 瘦身版核心架构** 与 **DeepSearch 多跳检索专精优化** 的全新独立框架（保留原 `DeepSearch_Agent` 原封不动作为对照基线）。
+一个用 Python 和 LangGraph 构建的多跳网页研究助手。给它一个需要跨网页核实的问题，可以在本地工作台追踪它查了什么、哪段原文支持了哪个判断，以及它为什么改变方向。
 
-## 核心架构（总 → 分）
+[快速上手](#快速上手) · [架构说明](docs/03-architecture/README.md) · [基准数据与图表](results/README.md)
 
-```text
-轻量研究简报 (brief_plan)
-   ↓
-Lead Agent（主模型 + 4 道洋葱中间件） ⇄ task() 动态并发派活（上限 3）
-   ├── explorer 子代理（宽搜、挖候选、保留实证别名）
-   └── verifier 子代理（单候选独立核验、反证检查、反向别名验证）
-   ↓
-综合短答案 + 可核验引用矩阵（outputs/answer.json, citations.json）
-```
+## 快速上手
 
-### 4 道硬护栏中间件（`deepsearch_flow/middlewares.py`）
-1. `DanglingToolCall`：发请求前自动补占位回执，防 HTTP 400。
-2. `SubagentLimit`：并发 ≤3 硬截断 + 物理拔掉子代理 `task()` 防套娃 + 单子代理超时隔离（`TIMED_OUT` 保留兄弟成果）。
-3. `SummarizationMiddleware`：超阈值把旧历史压入独立 `summary_text`。
-4. `BudgetGuard`：单题步数 / 工具调用 / 总耗时熔断。
-
-### 4 项 DeepSearch 专精升级（`deepsearch_flow/tools/`）
-1. **`source_errors` 显式透传**：严格区分 `all_sources_failed` / `partial_failure_empty` / `no_results`。
-2. **抓取前快模型 snippet 重排**：保留每条 `score` / `reason` / `kept` 过滤同名噪音页。
-3. **实证别名保留**：压缩器提取并传递有原文支撑的别名与译名。
-4. **可核验引用注册表**：统一分配 `[C1]`, `[C2]...` 绑定真实 URL 与短引句。
-
-### 本地三抽屉工作区（`runs/<run_id>/`）
-- `uploads/`（只读）：输入原件 `question.txt`
-- `workspace/`：搜索快照缓存（`search_snapshots/`）、分层 JSON 断点（`checkpoints/`）、子代理隔间日志（`subagents/`）、实时轨迹（`trace.jsonl`）
-- `outputs/`：`answer.json`、`answer.md`、`citations.json`
-
-## 运行方式
+在项目根目录使用 PowerShell 和 Python 3.11 或更高版本。离线测试无需密钥。
 
 ```powershell
-# 启动极简三栏 Trace 工作台（默认 http://127.0.0.1:18780）
-.venv\Scripts\python.exe -m deepsearch_flow.cli ui
-
-# 单题运行 / 连续重跑
-.venv\Scripts\python.exe -m deepsearch_flow.cli run --qid Q4 --repeat 2
-
-# 从断点续跑（新开运行目录，不覆盖原存档）
-.venv\Scripts\python.exe -m deepsearch_flow.cli resume --parent <run_id> --step 01_after_brief
-
-# 跑满 11 题基线验收
-.venv\Scripts\python.exe -m deepsearch_flow.cli eval --limit 11
-
-# 运行单元测试
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -e ".[dev]"
 .venv\Scripts\python.exe -m pytest -q
 ```
+
+启动工作台前，按[配置指南](docs/04-reproduction/README.md)在本地填写模型与搜索服务密钥。实际运行问题可能产生费用。
+
+```powershell
+if (!(Test-Path .env)) { Copy-Item .env.example .env }
+# 编辑 .env 后启动
+.venv\Scripts\python.exe -X utf8 -m deepsearch_flow.cli ui
+```
+
+打开 [本地工作台](http://127.0.0.1:18780) 提交问题，或直接在命令行运行单题。
+
+```powershell
+.venv\Scripts\python.exe -X utf8 -m deepsearch_flow.cli run --question "你要核实的问题"
+```
+
+## 为什么要追踪每一步
+
+**找到网页，离拿到证据还有多远？** 一次检索找到了四万多字的版本日志，关键记录却在第 12,000 字之后。旧流程在这里把网页截断了。后续改为先保留全文，再按问题挑选段落，主控才有机会读到那条记录。
+
+## 从问题到证据
+
+| 阶段 | 具体改动 | 历史观测 |
+| --- | --- | --- |
+| ① 分解问题 | 把题目明说的条件和模型的猜测分开，给容易混淆的实体分别编号 | 正确区分条件与猜测的题数 **15/20 → 19/20** |
+| ② 检索与召回 | 合并候选后再重排，分别检查“搜到了吗”和“选中了吗” | 候选召回 **78.8% → 84.7%**，重排后命中 **65.7% → 50.2%** |
+| ③ 选段与压缩 | 从整篇正文选取最多 8 段，放宽压缩阈值至 8,000 字符 | 选段保留的事实 **64.1% → 80.2%**，送到主控时 **55.3% → 68.5%** |
+| ④ 账本推理 | 记录哪些假设已有证据、哪些被反驳、哪些还要查。先快查单个缺口，必要时再扩大搜索 | 抓页 **1,020 → 625 次**，减少 **38.7%**。预算内完成 **1/20 → 13/20** |
+
+第二步暴露了一个关键问题。候选里已经有有用的网页，重排器却可能因为摘要太短而把整批网页筛掉。只看召回率，就找不到证据丢在哪一步。
+
+## 两项贯穿全程的优化
+
+**让独立导师检查证据。** 主控可能把“只证明了前半句”记成“整条已证实”。没有过程导师时，这条记录可能一直留到终审。只给提醒时，下一轮仍能读到旧判断。允许导师改账本后，下一轮可以直接从待核实的部分接着查。20 题里有 **15 题发生过修订，共 45 次**。导师负责过程纠偏，答案评分另行进行。
+
+**减少重复计算和等待。** 固定规则放在消息开头，变化的账本放到末尾。历史基线 20 次运行与后续 160 次运行的 API 输入缓存命中率分别为 **16.73% 和 32.07%**。独立的 8 页并发压测中，复用 SSL 上下文并移出阻塞解析后，事件循环最长停顿从 **14.1 秒降至 0.153 秒**。
+
+这些数字来自历史配置的过程评估和独立压测。检索源、时限及样本量存在差异，预算内完成也不代表答对。详见[指标定义与比较边界](docs/02-experiments/README.md)。
+
+## 阅读路线
+
+- [设计演进](docs/01-evolution/README.md) · [具体案例](docs/02-experiments/case-studies.md) · [问题复盘](docs/01-evolution/lessons-learned.md)
+- [代码与架构](docs/03-architecture/README.md) · [配置与运行](docs/04-reproduction/README.md) · [图表和 CSV](results/README.md) · [历史笔记](docs/archive/)
+
+## 开源协议与致谢
+
+- 开源协议：[MIT License](LICENSE)
+- 致谢与数据边界声明：[NOTICE](NOTICE)（致谢 **DeerFlow** 与早期学习基线 **DeepSearch_Agent**）
+- 版本更新记录：[CHANGELOG.md](CHANGELOG.md)

@@ -1,5 +1,7 @@
 .venv/
 .env
+.search-quota/
+.llm-quota/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -8,3 +10,10 @@ runs/
 .DS_Store
 
 data/gaia_val_*.jsonl
+data/validation.jsonl
+*.egg-info/
+build/
+dist/
+results/*
+!results/README.md
+!results/v1_benchmarks/

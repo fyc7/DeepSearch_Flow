@@ -72,3 +72,41 @@ def test_eval_report_helpers_and_exact_counts() -> None:
     est = eval_report.estimate_cost_rmb(1_000_000, 100_000, cache_read_tokens=None)
     assert est["exact"] is False
     assert est["rmb_high"] > est["rmb_low"]
+
+
+def test_aggregate_rows_kv_cache_macro_and_micro() -> None:
+    def _row(inp: int, hit, url_cache: int = 0):
+        return {
+            "em": True,
+            "sem": True,
+            "abstained": False,
+            "rc_str": 1.0,
+            "rc_llm": None,
+            "rc_llm_strict": None,
+            "cp_ap": 1.0,
+            "cp_rate": 1.0,
+            "faith": None,
+            "faith_detail": None,
+            "status": "completed",
+            "overshoot": False,
+            "lead_steps": 3,
+            "total_tool_calls": 10,
+            "sub_cnt": 2,
+            "sub_tok_pct": 0.5,
+            "cache_hits": url_cache,
+            "elapsed_s": 10.0,
+            "input_tokens": inp,
+            "total_tokens": inp + 10,
+            "cache_read_tokens": hit,
+            "cost": eval_report.estimate_cost_rmb(inp, 10, cache_read_tokens=hit),
+        }
+
+    # Row 1: 100/200 = 0.5; Row 2: 200/1000 = 0.2; Row 3: None (ignored)
+    agg = eval_report.aggregate_rows([_row(200, 100), _row(1000, 200), _row(500, None)])
+    assert agg["kv_cache_count"] == 2
+    assert abs(agg["kv_cache_macro"] - 0.35) < 1e-9
+    assert abs(agg["kv_cache_micro"] - (300 / 1200)) < 1e-9
+    assert abs(agg["avg_cache_read_tokens"] - 150.0) < 1e-9
+    md = eval_report.format_markdown_summary(agg, label="kv-test")
+    assert "**KV Cache**" in md
+    assert "url_cache" in md

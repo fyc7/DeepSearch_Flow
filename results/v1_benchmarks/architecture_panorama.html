@@ -1,0 +1,35 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DeepSearch_Flow · 证据从哪里来，在哪里丢失</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#152e42;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif}
+main{max-width:1050px;padding:4vw 22px;margin:auto}header{background:#112e42;color:white;padding:30px;border-radius:18px}
+h1,h2,p{margin:0 0 12px}h1{font-size:clamp(25px,4vw,38px)}h2{font-size:21px}header p{color:#d7e7eb;margin:0}
+small,strong{font-weight:700;color:#00695e}header small{color:#79deca;letter-spacing:1px}
+section{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:16px 0}
+article,aside{padding:24px;background:white;border:1px solid #dce4ea;border-radius:16px;display:flex;flex-direction:column;break-inside:avoid}
+.bars{margin-top:auto;font-variant-numeric:tabular-nums}.bars div{display:grid;grid-template-columns:40px 1fr 64px;gap:8px;align-items:center}
+i,b{height:12px;display:block;border-radius:4px}i{background:#edf1f5}b{background:#8c9fb2}div+div b{background:#008575}
+footer{font-size:14px;color:#4c6271;margin-top:14px}aside{background:#e3f2ef}aside p{margin:0}
+table{width:100%;border-collapse:collapse;font-size:15px}th,td{padding:6px 0;text-align:left;border-bottom:1px solid #dce4ea}td:last-child,th:last-child{text-align:right}
+@media(max-width:750px){section{grid-template-columns:1fr}article,main,header,aside{padding:16px}}@media print{body{background:white}*{print-color-adjust:exact}}
+</style><main><header><small>DEEPSEARCH_FLOW　 /　历史基准</small><h1>搜到网页，离拿到证据还有多远？</h1>
+<p>同一批 20 道多跳网页题，沿着四个环节看证据如何流动。条形图均从 0 到 100%，各卡片比较对应阶段的历史配置。</p></header><section><article><small>01　分解问题</small><h2>把原题条件与待查猜测分开，给同类实体分别编号，减少指代混淆。</h2><p>能区分条件和猜测的题目</p>
+ <div class="bars"><div>改前<i><b style="width:75%"></b></i><strong>75%</strong></div>
+ <div>改后<i><b style="width:95%"></b></i><strong>95%</strong></div></div>
+ <footer>同一标准盲评，15/20 → 19/20 题。</footer></article><article><small>02　检索召回</small><h2>候选里有用的页面更多，但收紧筛选门槛后，重排前四页命中率从 65.7% 降至 50.2%。</h2><p>候选召回率</p>
+ <div class="bars"><div>改前<i><b style="width:78.8%"></b></i><strong>78.8%</strong></div>
+ <div>改后<i><b style="width:84.7%"></b></i><strong>84.7%</strong></div></div>
+ <footer>按题平均。检索源和时限也有变化。</footer></article><article><small>03　选段与压缩</small><h2>全文选段后再压缩。最终送达主控的事实比例从 55.3% 提高到 68.5%。</h2><p>选段后保留的事实比例</p>
+ <div class="bars"><div>改前<i><b style="width:64.1%"></b></i><strong>64.1%</strong></div>
+ <div>改后<i><b style="width:80.2%"></b></i><strong>80.2%</strong></div></div>
+ <footer>按题平均。同源 13 题的交付留存为 56.4% → 61.5%。</footer></article><article><small>04　账本推理</small><h2>先补查缺失条件，必要时再扩大搜索。抓页从 1,020 次减至 625 次，减少 38.7%。</h2><p>预算内完成的题目</p>
+ <div class="bars"><div>改前<i><b style="width:5%"></b></i><strong>5%</strong></div>
+ <div>改后<i><b style="width:65%"></b></i><strong>65%</strong></div></div>
+ <footer>1/20 → 13/20 题。同源且均限 900 秒，完成不代表答对。</footer></article></section><aside><h2>长网页里的证据为什么会消失？</h2><p>一份四万多字的版本日志中，目标在第 12,000 字以后。先截断就找不到它。保留全文再挑段落时，选段中的必要事实由 8/152 变为 65/189。两次检索获得的材料也有差异。</p></aside>
+<section><article><small>独立导师</small><h2>下一轮还会沿用旧结论吗？</h2><p>允许导师改账本后，有 15 题发生过修订，共 45 次。只发提醒时，原判断仍留在账本里。</p>
+<table><tr><th>过程监督</th><th>证据不足 / 标为已证实</th></tr><tr><td>仅终审</td><td>43/72 · 59.7%</td></tr><tr><td>只提醒</td><td>40/59 · 67.8%</td></tr><tr><td>允许修订</td><td>29/47 · 61.7%</td></tr></table>
+<footer>修订组的残留条数更少，占比仍高于仅终审。该组限时从 900 秒缩短到 600 秒，提醒传递也有修复。</footer></article>
+<article><small>缓存与异步抓取</small><h2>重复输入和等待各占多少？</h2><p>规则放在前面，变化的账本放到末尾。按总命中量除以总输入量计算 API 输入缓存命中率。</p>
+<table><tr><th>历史范围</th><th>命中率</th></tr><tr><td>基线 · 20 次</td><td>16.73%</td></tr><tr><td>后续多配置 · 160 次</td><td>32.07%</td></tr></table>
+<footer>两批配置不同，不据此推算单一改动收益或显存占用。独立 8 页并发压测的事件循环最长停顿为 14,101 → 153 毫秒。</footer></article></section>
+<footer>开发期间的过程评估与独立压测，未用发布版重跑。未判定和不适用的记录不计错。详细计数见同目录的两份 CSV。</footer></main></html>

@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import shutil
+from types import SimpleNamespace
 from datetime import datetime
+
+import pytest
 from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+import deepsearch_flow.runner as runner
 import web.server as srv
 from deepsearch_flow.config import FlowConfig, ModelSpec
 from deepsearch_flow.events import TraceEmitter
@@ -13,13 +18,22 @@ from deepsearch_flow.schemas import RunSummary
 from deepsearch_flow.workspace import RunWorkspace
 
 
-def test_web_ui_and_api_smoke(tmp_path: Path, monkeypatch):
+@pytest.fixture
+def sample_data(tmp_path):
+    # Isolate tests from private datasets in the local checkout.
+    data = tmp_path / "data"
+    data.mkdir()
+    shutil.copy(Path(__file__).resolve().parents[1] / "data" / "blind_10_20261227.jsonl", data)
+    return data
+
+
+def test_web_ui_and_api_smoke(tmp_path: Path, monkeypatch, sample_data):
     tmp_cfg = FlowConfig(
         lead_model=ModelSpec(model="qwen3.5-plus", api_key="k", base_url="http://x"),
         flash_model=ModelSpec(model="qwen-flash", api_key="k", base_url="http://x"),
         runs_dir=tmp_path / "runs",
         skills_dir=Path(__file__).resolve().parents[1] / "skills",
-        data_dir=Path(__file__).resolve().parents[1] / "data",
+        data_dir=sample_data,
     )
     monkeypatch.setattr(srv, "cfg", tmp_cfg)
     monkeypatch.setattr(srv.manager, "cfg", tmp_cfg)
@@ -32,9 +46,9 @@ def test_web_ui_and_api_smoke(tmp_path: Path, monkeypatch):
             run_id="demo_r1",
             question="demo q",
             question_id="Q4",
-            ground_truth="星桥纪",
+            ground_truth="demo",
             status="completed",
-            final_answer="星桥纪",
+            final_answer="demo",
             exact_match=True,
             citation_ok=True,
         ),
@@ -53,7 +67,7 @@ def test_web_ui_and_api_smoke(tmp_path: Path, monkeypatch):
     r_ov = client.get("/api/overview")
     assert r_ov.status_code == 200
     body = r_ov.json()
-    assert body["stats"]["total_questions"] == 11
+    assert body["stats"]["total_questions"] == 10
     assert body["stats"]["passed"] == 1
 
     r_det = client.get("/api/runs/demo_r1")
@@ -73,13 +87,15 @@ def test_web_ui_and_api_smoke(tmp_path: Path, monkeypatch):
     assert client.post("/api/run", json={"question_id": "Q4", "max_total_tool_calls": 9999}).status_code == 422
 
 
-def test_selected_eval_queues_only_requested_questions_once(monkeypatch):
+def test_selected_eval_queues_only_requested_questions_once(monkeypatch, sample_data):
+    (sample_data / "validation.jsonl").write_text('{"question":"example","answer":"demo"}\n' * 11, encoding="utf-8")
     model = ModelSpec(model="fake", api_key="offline", base_url="http://x")
-    cfg = FlowConfig(lead_model=model, flash_model=model, data_dir=Path(__file__).resolve().parents[1] / "data")
+    cfg = FlowConfig(lead_model=model, flash_model=model, data_dir=sample_data)
     monkeypatch.setattr(srv, "load_config", lambda **kwargs: cfg)
     monkeypatch.setattr(srv.manager, "cfg", cfg)
     jobs = []
-    monkeypatch.setattr(srv.manager, "start_jobs", lambda batch, label: jobs.extend(batch) or {"label": label})
+    seen_conc = []
+    monkeypatch.setattr(srv.manager, "start_jobs", lambda batch, label, concurrency=1: (seen_conc.append(concurrency), jobs.extend(batch))[1] or {"label": label, "concurrency": concurrency})
     client = TestClient(srv.app)
     for bad in ([], ["Q1", "q1"], ["Q99"]):
         assert client.post("/api/eval", json={"question_ids": bad}).status_code == 422
@@ -128,7 +144,7 @@ def test_mark_stale_running_runs(tmp_path: Path):
     assert ws_stop.load_meta().status == "stopped"
 
 
-def test_version_grouping_inference_and_overview(tmp_path: Path, monkeypatch):
+def test_version_grouping_inference_and_overview(tmp_path: Path, monkeypatch, sample_data):
     timeline = [
         (datetime.fromisoformat("2026-12-26T17:26:25+08:00"), "v0.1.0"),
         (datetime.fromisoformat("2026-12-26T23:41:32+08:00"), "v0.7.2"),
@@ -144,10 +160,11 @@ def test_version_grouping_inference_and_overview(tmp_path: Path, monkeypatch):
         flash_model=ModelSpec(model="deepseek-chat", api_key="k", base_url="http://x"),
         runs_dir=tmp_path / "runs",
         skills_dir=Path(__file__).resolve().parents[1] / "skills",
-        data_dir=Path(__file__).resolve().parents[1] / "data",
+        data_dir=sample_data,
     )
     monkeypatch.setattr(srv, "cfg", tmp_cfg)
     monkeypatch.setattr(srv.manager, "cfg", tmp_cfg)
+    monkeypatch.setattr(runner, "load_version_timeline", lambda: timeline)
     ws_old = RunWorkspace(tmp_cfg.runs_dir, "old_r")
     ws_old.save_meta(RunSummary(run_id="old_r", question="q_old", question_id="Q1", created_at="2026-12-26T23:45:00+08:00", status="completed"))
     ws_new = RunWorkspace(tmp_cfg.runs_dir, "new_r")
@@ -161,13 +178,26 @@ def test_version_grouping_inference_and_overview(tmp_path: Path, monkeypatch):
     assert by_id["new_r"] == "v0.7.3"
 
 
-def test_lineage_endpoint_and_resume_edges(tmp_path: Path, monkeypatch):
+def test_lineage_endpoint_and_resume_edges(tmp_path: Path, monkeypatch, sample_data):
+    # Supply a deterministic git log even in a source archive or shallow clone.
+    tags = ["v0.3.0", "v0.6.5", "v0.6.6", "v0.6.7", "v0.6.8",
+            "v0.7.1", "v0.7.2", "v0.7.3", "v0.7.4", "v0.7.5"]
+    log = "\n".join(
+        f"{i}|{i-1 if i else ''}|{i}|2026-12-27T00:00:00+08:00|tag: {tag}|release"
+        for i, tag in enumerate(tags)
+    )
+    monkeypatch.setattr(runner, "_GRAPH_CACHE", {"ts": 0})
+    with monkeypatch.context() as git:
+        git.setattr(runner, "subprocess", SimpleNamespace(
+            run=lambda *args, **kwargs: SimpleNamespace(returncode=0, stdout=log)
+        ))
+        runner._load_git_tag_graph(force_refresh=True)
     tmp_cfg = FlowConfig(
         lead_model=ModelSpec(model="deepseek-chat", api_key="k", base_url="http://x"),
         flash_model=ModelSpec(model="deepseek-chat", api_key="k", base_url="http://x"),
         runs_dir=tmp_path / "runs",
         skills_dir=Path(__file__).resolve().parents[1] / "skills",
-        data_dir=Path(__file__).resolve().parents[1] / "data",
+        data_dir=sample_data,
     )
     monkeypatch.setattr(srv, "cfg", tmp_cfg)
     monkeypatch.setattr(srv.manager, "cfg", tmp_cfg)
@@ -206,8 +236,7 @@ def test_lineage_endpoint_and_resume_edges(tmp_path: Path, monkeypatch):
         assert len(n_map[ver]["details"]) >= 1, f"{ver} missing details"
 
 
-def test_run_detail_includes_metrics_and_caches_ragas_eval(tmp_path: Path, monkeypatch):
-    from types import SimpleNamespace
+def test_run_detail_includes_metrics_and_caches_ragas_eval(tmp_path: Path, monkeypatch, sample_data):
     import json as _json
     from deepsearch_flow.schemas import CitationRecord, TokenTotals
 
@@ -216,7 +245,7 @@ def test_run_detail_includes_metrics_and_caches_ragas_eval(tmp_path: Path, monke
         flash_model=ModelSpec(model="fake", api_key="offline", base_url="http://x"),
         runs_dir=tmp_path / "runs",
         skills_dir=Path(__file__).resolve().parents[1] / "skills",
-        data_dir=Path(__file__).resolve().parents[1] / "data",
+        data_dir=sample_data,
     )
     monkeypatch.setattr(srv, "cfg", tmp_cfg)
     monkeypatch.setattr(srv.manager, "cfg", tmp_cfg)

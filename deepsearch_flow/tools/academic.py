@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from .. import observations as obs
+
 import asyncio
 import html
 import re
@@ -164,13 +166,10 @@ class AcademicApiFetcher:
 
         return get_cached_ssl_context()
 
-    def _clip(self, text: str) -> str:
-        cap = max(2000, int(self.cfg.fetch_max_chars))
-        return (text[:cap] + "\n\n[内容截断]") if len(text) > cap else text
-
     async def _fetch_europepmc_fulltext(self, client: httpx.AsyncClient, pmcid: str, url: str, fallback_title: str) -> Optional[Document]:
         api = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{quote(pmcid)}/fullTextXML"
         try:
+            obs.record("fetch_request", name="academic")
             resp = await client.get(api)
             if resp.status_code != 200 or len(resp.text) < 400:
                 return None
@@ -180,7 +179,7 @@ class AcademicApiFetcher:
             return Document(
                 url=url,
                 title=fallback_title or pmcid,
-                content=self._clip(clean),
+                content=clean,
                 fetcher="europepmc_oa",
                 quality="ok",
             )
@@ -189,6 +188,7 @@ class AcademicApiFetcher:
 
     async def _fetch_pubmed(self, client: httpx.AsyncClient, pmid: str, url: str) -> Document:
         api = f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=pubmed&id={quote(pmid)}&retmode=xml"
+        obs.record("fetch_request", name="academic")
         resp = await client.get(api)
         resp.raise_for_status()
         title, abstract, meta, pmcid = _parse_pubmed_xml(resp.text)
@@ -200,12 +200,13 @@ class AcademicApiFetcher:
         content = "\n\n".join(parts).strip()
         if not content:
             raise RuntimeError(f"pubmed_empty:{pmid}")
-        return Document(url=url, title=title or f"PubMed {pmid}", content=self._clip(content), fetcher="pubmed_api", quality="ok")
+        return Document(url=url, title=title or f"PubMed {pmid}", content=content, fetcher="pubmed_api", quality="ok")
 
     async def _fetch_doi(self, client: httpx.AsyncClient, doi: str, url: str) -> Document:
         # 1) Europe PMC：命中 OA 且有 PMCID 时优先拿公开全文 XML；否则取官方摘要
         epmc_url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=DOI:%22{quote(doi, safe='')}%22&format=json&resultType=core&pageSize=1"
         try:
+            obs.record("fetch_request", name="academic")
             resp = await client.get(epmc_url)
             if resp.status_code == 200:
                 rows = (((resp.json() or {}).get("resultList") or {}).get("result") or [])
@@ -230,12 +231,13 @@ class AcademicApiFetcher:
                         meta = " · ".join(x for x in (journal, year, f"DOI:{doi}", pmcid) if x)
                         extra = f"\n开放副本链接：{oa_pdf}" if oa_pdf else ""
                         content = f"标题：{title}\n元数据：{meta}{extra}\n\n摘要（官方 API，非 OA 正文未公开）：\n{abstract}" if not is_oa else f"标题：{title}\n元数据：{meta}{extra}\n\n摘要：\n{abstract}"
-                        return Document(url=url, title=title or doi, content=self._clip(content), fetcher="europepmc_meta", quality="ok")
+                        return Document(url=url, title=title or doi, content=content, fetcher="europepmc_meta", quality="ok")
         except Exception:
             pass
 
         # 2) OpenAlex 回退：覆盖非生物医学学科（CS/物理/人文等 DOI）
         oa_url = f"https://api.openalex.org/works/https://doi.org/{quote(doi, safe='/')}"
+        obs.record("fetch_request", name="academic")
         resp = await client.get(oa_url)
         resp.raise_for_status()
         work = resp.json() or {}
@@ -255,13 +257,14 @@ class AcademicApiFetcher:
         return Document(
             url=url,
             title=title or doi,
-            content=self._clip("\n\n".join(p for p in parts if p)),
+            content="\n\n".join(p for p in parts if p),
             fetcher="openalex_meta",
             quality="ok" if abstract else "short_shell",
         )
 
     async def _fetch_arxiv(self, client: httpx.AsyncClient, arxiv_id: str, url: str) -> Document:
         api = f"https://export.arxiv.org/api/query?id_list={quote(arxiv_id)}"
+        obs.record("fetch_request", name="academic")
         resp = await client.get(api)
         resp.raise_for_status()
         items = _parse_arxiv_atom(resp.text)
@@ -269,7 +272,7 @@ class AcademicApiFetcher:
             raise RuntimeError(f"arxiv_empty:{arxiv_id}")
         it = items[0]
         content = f"标题：{it['title']}\n作者：{it['authors']}\n日期：{it['published']}\n\n摘要：\n{it['summary']}"
-        return Document(url=url, title=it["title"], content=self._clip(content), fetcher="arxiv_api", quality="ok")
+        return Document(url=url, title=it["title"], content=content, fetcher="arxiv_api", quality="ok")
 
     async def fetch(self, url: str, query: Optional[str] = None) -> Document:
         kind, ident = _extract_academic_id(url)
@@ -308,6 +311,7 @@ async def search_academic(query: str, *, max_results: int = 5, timeout_s: float 
             "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
             f"?query={quote(clean_q)}&format=json&resultType=core&pageSize={per}"
         )
+        obs.record("provider", name="academic")
         resp = await client.get(url)
         resp.raise_for_status()
         rows = (((resp.json() or {}).get("resultList") or {}).get("result") or [])
@@ -332,6 +336,7 @@ async def search_academic(query: str, *, max_results: int = 5, timeout_s: float 
 
     async def _query_arxiv(client: httpx.AsyncClient) -> list[SearchResult]:
         url = f"https://export.arxiv.org/api/query?search_query=all:{quote(clean_q)}&start=0&max_results={min(per, 3)}"
+        obs.record("provider", name="academic")
         resp = await client.get(url)
         resp.raise_for_status()
         out: list[SearchResult] = []
@@ -348,6 +353,10 @@ async def search_academic(query: str, *, max_results: int = 5, timeout_s: float 
     ) as client:
         raw = await asyncio.gather(_query_europepmc(client), _query_arxiv(client), return_exceptions=True)
 
+    if obs.enabled():
+        obs.record("sources", query=clean_q, names=["europepmc", "arxiv"],
+                   rows=[[] if isinstance(r, Exception) else [x.model_dump() for x in r] for r in raw],
+                   errors=[name for name, r in zip(("europepmc", "arxiv"), raw) if isinstance(r, Exception)])
     for src, res in zip(("europepmc", "arxiv"), raw):
         if isinstance(res, Exception):
             source_errors[src] = f"{type(res).__name__}: {str(res)[:140]}"

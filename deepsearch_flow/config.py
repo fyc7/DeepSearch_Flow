@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Optional
 
@@ -42,12 +42,21 @@ def _env_bool(name: str, default: bool = False) -> bool:
 @dataclass(frozen=True)
 class ModelSpec:
     model: str
-    api_key: str
+    api_key: str = field(repr=False)
     base_url: str
     temperature: float = 0.2
     enable_thinking: bool = False
     timeout_s: float = 60.0
     max_tokens: int = 2400
+    siliconflow_key: str = field(default="", repr=False)
+
+    @property
+    def active_model(self) -> str:
+        if self.siliconflow_key:
+            from .llm_route import SF_MODEL, exhausted_marker
+            if not exhausted_marker(self.siliconflow_key).exists():
+                return SF_MODEL
+        return self.model
 
 
 @dataclass(frozen=True)
@@ -67,21 +76,21 @@ class GuardrailConfig:
 
 @dataclass(frozen=True)
 class RetrievalConfig:
-    search_sources: str = "serper,iqs,tavily,exa,bocha,duckduckgo"
+    search_sources: str = "duckduckgo,serper,iqs,tavily,bocha,exa"
     per_source_results: int = 5
     max_results: int = 10
     search_timeout_s: float = 20.0
     rerank_topk: int = 4
     fetch_mode: str = "hybrid"
     fetch_timeout_s: float = 20.0
-    fetch_max_chars: int = 12000
-    fetch_query_topk: int = 4
+    fetch_query_topk: int = 8
     fetch_query_chunk_size: int = 800
     fetch_query_chunk_overlap: int = 120
-    compress_max_doc_chars: int = 6000
+    compress_max_doc_chars: int = 8000
     jina_base_url: str = "https://r.jina.ai/"
     jina_api_key: str = ""
     hyp_escalate_to_verifier: bool = False
+    search_primary_sources: str = ""
 
 
 @dataclass(frozen=True)
@@ -141,18 +150,18 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
         summarize_char_budget=max(2000, _env_int("SUMMARIZE_CHAR_BUDGET", 12000)),
     )
     retrieval = RetrievalConfig(
-        search_sources=_env("SEARCH_SOURCES", "serper,iqs,tavily,exa,bocha,duckduckgo"),
+        search_sources=_env("SEARCH_SOURCES", RetrievalConfig.search_sources),
+        search_primary_sources=_env("SEARCH_PRIMARY_SOURCES"),
         per_source_results=max(1, _env_int("SEARCH_PER_SOURCE_RESULTS", 5)),
         max_results=max(3, _env_int("SEARCH_MAX_RESULTS", 10)),
         search_timeout_s=max(5.0, _env_float("SEARCH_TIMEOUT_S", 20.0)),
         rerank_topk=max(1, _env_int("RERANK_TOPK", 4)),
         fetch_mode=_env("FETCH_MODE", "hybrid").lower(),
         fetch_timeout_s=max(5.0, _env_float("FETCH_TIMEOUT_S", 20.0)),
-        fetch_max_chars=max(2000, _env_int("FETCH_MAX_CHARS", 12000)),
-        fetch_query_topk=max(1, _env_int("FETCH_QUERY_TOPK", 4)),
+        fetch_query_topk=max(1, _env_int("FETCH_QUERY_TOPK", RetrievalConfig.fetch_query_topk)),
         fetch_query_chunk_size=max(200, _env_int("FETCH_QUERY_CHUNK_SIZE", 800)),
         fetch_query_chunk_overlap=max(0, _env_int("FETCH_QUERY_CHUNK_OVERLAP", 120)),
-        compress_max_doc_chars=max(1000, _env_int("COMPRESS_MAX_DOC_CHARS", 6000)),
+        compress_max_doc_chars=max(1000, _env_int("COMPRESS_MAX_DOC_CHARS", RetrievalConfig.compress_max_doc_chars)),
         jina_base_url=_env("JINA_READER_BASE_URL", "https://r.jina.ai/"),
         jina_api_key=_env("JINA_API_KEY", ""),
         hyp_escalate_to_verifier=_env_bool("HYP_ESCALATE_TO_VERIFIER", False),
@@ -166,6 +175,16 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
         timeout_s=_env_float("MENTOR_TIMEOUT_S", lead_model.timeout_s),
         max_tokens=_env_int("MENTOR_MAX_TOKENS", lead_model.max_tokens),
     )
+    if _env_bool("SILICONFLOW_FIRST"):
+        sf_key = _env("SILICONFLOW_API_KEY")
+        if not sf_key:
+            raise RuntimeError("启用硅基流动优先时必须配置 SILICONFLOW_API_KEY。")
+        for spec in (lead_model, flash_model, mentor_model):
+            if spec.base_url.rstrip("/") not in ("https://api.deepseek.com", "https://api.deepseek.com/v1"):
+                raise RuntimeError("硅基流动的备用接口必须为 DeepSeek 官方地址。")
+        lead_model = replace(lead_model, siliconflow_key=sf_key)
+        flash_model = replace(flash_model, siliconflow_key=sf_key)
+        mentor_model = replace(mentor_model, siliconflow_key=sf_key)
     runs_dir = Path(_env("DEEPSEARCH_FLOW_RUNS_DIR", str(PROJECT_ROOT / "runs")))
     return FlowConfig(
         lead_model=lead_model,
@@ -181,7 +200,17 @@ def load_config(*, require_api_key: bool = True) -> FlowConfig:
     )
 
 
-def build_chat_llm(spec: ModelSpec):
+def build_chat_llm(spec: ModelSpec, *, emitter=None):
+    if not spec.siliconflow_key:
+        return _chat_client(spec)
+    from .llm_route import BalanceFallback, SF_BASE, SF_MODEL, exhausted_marker
+    primary = replace(spec, model=SF_MODEL, base_url=SF_BASE, api_key=spec.siliconflow_key)
+    return BalanceFallback(
+        _chat_client(primary), _chat_client(spec), exhausted_marker(spec.siliconflow_key), emitter
+    )
+
+
+def _chat_client(spec: ModelSpec):
     """统一构造支持 native bind_tools() 的 ChatOpenAI 实例。"""
     from langchain_openai import ChatOpenAI
 
@@ -193,7 +222,13 @@ def build_chat_llm(spec: ModelSpec):
         "timeout": spec.timeout_s,
         "max_tokens": spec.max_tokens,
     }
-    if spec.enable_thinking:
+    if spec.siliconflow_key:
+        from .llm_route import SF_BASE
+        if spec.base_url.rstrip("/") == SF_BASE:
+            kwargs["extra_body"] = {"enable_thinking": spec.enable_thinking}
+        else:
+            kwargs["extra_body"] = {"thinking": {"type": "enabled" if spec.enable_thinking else "disabled"}}
+    elif spec.enable_thinking:
         if "deepseek.com" in (spec.base_url or "").lower():
             kwargs["extra_body"] = {"thinking": {"type": "enabled"}}
         else:
